@@ -1071,11 +1071,10 @@ impl AppConfig {
     }
 
     pub fn can_start_data_transfer(&self) -> bool {
-        self.device_role() == Some(uci::DeviceRole::Initiator)
-    }
-
-    pub fn can_receive_data_transfer(&self) -> bool {
-        self.device_role() == Some(uci::DeviceRole::Responder)
+        matches!(
+            self.device_role(),
+            Some(uci::DeviceRole::Initiator | uci::DeviceRole::Responder)
+        )
     }
 
     pub fn invalid_start_reason(&self) -> Option<uci::ReasonCode> {

@@ -668,18 +668,16 @@ impl HostModel {
             session_type,
             SessionType::FiraRangingAndInBandDataSession | SessionType::FiraDataTransferSession
         );
-        if !supports_data || !is_controller {
+        if !supports_data {
             if let Some(first_frag) = fragments.first() {
                 self.pica.handle_packet(handle, first_frag, self.now);
                 let drained = self.monitor.observe_drain(&mut self.pica);
                 let status_ntf: uci::SessionDataTransferStatusNtf =
                     UciMonitor::decode_response(&drained, handle);
-                let expected = if !supports_data {
+                assert_eq!(
+                    status_ntf.status,
                     DataTransferNtfStatusCode::UciDataTransferStatusSessionTypeNotSupported
-                } else {
-                    DataTransferNtfStatusCode::UciDataTransferStatusErrorRejected
-                };
-                assert_eq!(status_ntf.status, expected);
+                );
             }
             return;
         }
@@ -708,10 +706,10 @@ impl HostModel {
             && matches!(
                 self.sessions.get(&(peer_handle, session_id)),
                 Some(SessionKind::Twr {
-                    is_controller: false,
+                    is_controller: peer_is_controller,
                     peer_handle: back_peer,
                     ..
-                }) if *back_peer == handle
+                }) if *peer_is_controller != is_controller && *back_peer == handle
             );
         self.in_flight_data.insert(
             (handle, session_id),

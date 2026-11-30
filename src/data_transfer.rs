@@ -69,10 +69,18 @@ impl Session {
             && self.app_config.can_start_data_transfer()
     }
 
-    pub fn can_receive_data_transfer(&self, dst_mac_address: MacAddress) -> bool {
+    pub fn can_receive_data_transfer(
+        &self,
+        dst_mac_address: MacAddress,
+        sender_role: uci::DeviceRole,
+    ) -> bool {
         self.state == SessionState::SessionStateActive
             && self.supports_data_transfer()
-            && self.app_config.can_receive_data_transfer()
+            && matches!(
+                (self.app_config.device_role(), sender_role),
+                (Some(uci::DeviceRole::Initiator), uci::DeviceRole::Responder)
+                    | (Some(uci::DeviceRole::Responder), uci::DeviceRole::Initiator)
+            )
             && self.app_config.device_mac_address() == Some(dst_mac_address)
     }
 
@@ -255,9 +263,14 @@ impl Session {
 }
 
 impl Device {
-    pub fn can_receive_data_transfer(&self, session_id: u32, dst_mac_address: MacAddress) -> bool {
+    pub fn can_receive_data_transfer(
+        &self,
+        session_id: u32,
+        dst_mac_address: MacAddress,
+        sender_role: uci::DeviceRole,
+    ) -> bool {
         self.session(session_id)
-            .is_some_and(|session| session.can_receive_data_transfer(dst_mac_address))
+            .is_some_and(|session| session.can_receive_data_transfer(dst_mac_address, sender_role))
     }
 
     pub fn data_message_snd(
@@ -326,13 +339,16 @@ impl Pica {
             return None;
         }
         let dst_mac_address = data_transfer.dst_mac_address;
+        let sender_role = session.app_config.device_role()?;
         self.devices
             .values()
             .find(|peer_entry| {
                 peer_entry.device.handle != device_handle
-                    && peer_entry
-                        .device
-                        .can_receive_data_transfer(session_id, dst_mac_address)
+                    && peer_entry.device.can_receive_data_transfer(
+                        session_id,
+                        dst_mac_address,
+                        sender_role,
+                    )
             })
             .map(|peer_entry| peer_entry.device.handle)
     }
@@ -350,6 +366,7 @@ mod tests {
 
     const DATA_SESSION_ID: u32 = 0x4242;
     const CONTROLLER_MAC: [u8; 2] = [0x34, 0x12];
+    const CONTROLLER_ADDR: u64 = 0x1234;
     const RESPONDER_MAC: [u8; 2] = [0x78, 0x56];
     const RESPONDER_ADDR: u64 = 0x5678;
     const RANGING_DURATION_MS: u32 = 200;
@@ -388,17 +405,18 @@ mod tests {
         handle
     }
 
-    fn send_complete_data(
+    fn send_complete_data_to(
         pica: &mut Pica,
         handle: Handle,
         session_id: u32,
+        dst_addr: u64,
         seq: u16,
         payload: &[u8],
     ) {
         let msg = DataMessageSnd {
             pbf: PacketBoundaryFlag::Complete,
             session_handle: session_id,
-            destination_address: RESPONDER_ADDR,
+            destination_address: dst_addr,
             data_sequence_number: seq,
             application_data: payload.to_vec(),
         }
@@ -413,6 +431,16 @@ mod tests {
         .encode_to_vec()
         .unwrap();
         pica.handle_packet(handle, &pkt, Instant::now());
+    }
+
+    fn send_complete_data(
+        pica: &mut Pica,
+        handle: Handle,
+        session_id: u32,
+        seq: u16,
+        payload: &[u8],
+    ) {
+        send_complete_data_to(pica, handle, session_id, RESPONDER_ADDR, seq, payload);
     }
 
     fn take_packet<T: Packet>(packets: &mut Vec<Vec<u8>>) -> T {
@@ -498,22 +526,138 @@ mod tests {
     }
 
     #[test]
-    fn data_send_from_responder_emits_rejected() {
+    fn data_send_from_responder_delivers_to_initiator() {
         let mut pica = Pica::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
-        let responder = start_data_session(
+        let initiator = start_data_session(
             &mut pica,
             DATA_SESSION_ID,
             SessionType::FiraDataTransferSession,
-            DeviceRole::Responder,
-            DeviceType::Controlee,
+            DeviceRole::Initiator,
+            DeviceType::Controller,
         );
-        send_complete_data(&mut pica, responder, DATA_SESSION_ID, 5, b"blocked");
+        let responder = add_reset_device(&mut pica);
+        start_fira_session(
+            &mut pica,
+            responder,
+            &FiraSessionConfig {
+                session_id: DATA_SESSION_ID,
+                session_type: SessionType::FiraDataTransferSession,
+                role: DeviceRole::Responder,
+                dev_type: DeviceType::Controlee,
+                mac_mode: MacAddressMode::Mode0,
+                multi_node_mode: MultiNodeMode::OneToOne,
+                local_mac: &RESPONDER_MAC,
+                dst_mac: Some(&CONTROLLER_MAC),
+                ranging_round_usage: RangingRoundUsage::DsTwrDeferredMode,
+                ranging_duration_ms: RANGING_DURATION_MS,
+                extra_tlvs: vec![],
+            },
+        );
+
+        send_complete_data_to(
+            &mut pica,
+            responder,
+            DATA_SESSION_ID,
+            CONTROLLER_ADDR,
+            5,
+            b"reply",
+        );
+        let credit =
+            SessionDataCreditNtf::decode_full(&pica.drain_packets().next().unwrap().1).unwrap();
+        assert_eq!(
+            credit.credit_availability,
+            CreditAvailability::CreditNotAvailable
+        );
+
+        pica.ranging(responder, DATA_SESSION_ID);
+        let mut initiator_pkts = Vec::new();
+        let mut responder_pkts = Vec::new();
+        for (handle, pkt) in pica.drain_packets() {
+            if handle == initiator {
+                initiator_pkts.push(pkt);
+            } else if handle == responder {
+                responder_pkts.push(pkt);
+            }
+        }
+        let rcv: DataMessageRcv = take_packet(&mut initiator_pkts);
+        assert_eq!(rcv.session_handle, DATA_SESSION_ID);
+        assert_eq!(rcv.source_address, RESPONDER_ADDR);
+        assert_eq!(rcv.data_sequence_number, 5);
+        assert_eq!(rcv.application_data, b"reply");
+        assert_eq!(
+            take_packet::<SessionDataCreditNtf>(&mut responder_pkts).credit_availability,
+            CreditAvailability::CreditAvailable
+        );
+        assert_eq!(
+            take_packet::<SessionDataTransferStatusNtf>(&mut responder_pkts).status,
+            DataTransferNtfStatusCode::UciDataTransferStatusOk
+        );
+    }
+
+    #[test]
+    fn data_send_from_non_twr_role_emits_rejected() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+        let advertiser = start_data_session(
+            &mut pica,
+            DATA_SESSION_ID,
+            SessionType::FiraDataTransferSession,
+            DeviceRole::Advertiser,
+            DeviceType::Controller,
+        );
+        send_complete_data(&mut pica, advertiser, DATA_SESSION_ID, 5, b"blocked");
         let err_pkt = pica.drain_packets().next().unwrap().1;
         assert_eq!(
             SessionDataTransferStatusNtf::decode_full(&err_pkt)
                 .unwrap()
                 .status,
             DataTransferNtfStatusCode::UciDataTransferStatusErrorRejected
+        );
+    }
+
+    #[test]
+    fn data_send_does_not_deliver_to_same_role_peer() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+        let sender = start_data_session(
+            &mut pica,
+            DATA_SESSION_ID,
+            SessionType::FiraDataTransferSession,
+            DeviceRole::Initiator,
+            DeviceType::Controller,
+        );
+        let same_role_peer = add_reset_device(&mut pica);
+        start_fira_session(
+            &mut pica,
+            same_role_peer,
+            &FiraSessionConfig {
+                session_id: DATA_SESSION_ID,
+                session_type: SessionType::FiraDataTransferSession,
+                role: DeviceRole::Initiator,
+                dev_type: DeviceType::Controller,
+                mac_mode: MacAddressMode::Mode0,
+                multi_node_mode: MultiNodeMode::OneToOne,
+                local_mac: &RESPONDER_MAC,
+                dst_mac: Some(&CONTROLLER_MAC),
+                ranging_round_usage: RangingRoundUsage::DsTwrDeferredMode,
+                ranging_duration_ms: RANGING_DURATION_MS,
+                extra_tlvs: vec![],
+            },
+        );
+
+        send_complete_data(&mut pica, sender, DATA_SESSION_ID, 9, b"loop");
+        let _ = pica.drain_packets().count();
+
+        pica.ranging(sender, DATA_SESSION_ID);
+        let mut sender_pkts = Vec::new();
+        for (handle, pkt) in pica.drain_packets() {
+            assert_ne!(
+                handle, same_role_peer,
+                "same-role peer must not receive data"
+            );
+            sender_pkts.push(pkt);
+        }
+        assert_eq!(
+            take_packet::<SessionDataTransferStatusNtf>(&mut sender_pkts).status,
+            DataTransferNtfStatusCode::UciDataTransferStatusErrorDataTransfer
         );
     }
 
