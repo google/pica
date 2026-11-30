@@ -111,6 +111,13 @@ impl PicaHarness {
         }
     }
 
+    pub fn has_queued<T: Packet>(&mut self, handle: Handle) -> bool {
+        self.drain();
+        self.packets
+            .get(&handle)
+            .is_some_and(|queue| queue.iter().any(|bytes| T::decode_full(bytes).is_ok()))
+    }
+
     pub fn pop<T: Packet>(&mut self, handle: Handle) -> T {
         self.drain();
         let queue = self
@@ -126,19 +133,13 @@ impl PicaHarness {
     }
 
     pub fn tick_until<T: Packet>(&mut self, handle: Handle) -> T {
-        self.drain();
-        while !self
-            .packets
-            .get(&handle)
-            .is_some_and(|queue| queue.iter().any(|bytes| T::decode_full(bytes).is_ok()))
-        {
+        while !self.has_queued::<T>(handle) {
             let deadline = self
                 .pica
                 .next_deadline()
                 .expect("expected active ranging tick");
             self.now = self.now.max(deadline);
             self.pica.tick(self.now);
-            self.drain();
         }
         self.pop::<T>(handle)
     }

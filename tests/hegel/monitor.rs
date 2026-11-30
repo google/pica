@@ -48,6 +48,7 @@ pub struct ObservedMeasurement {
     pub mac: MacAddress,
     pub status: Status,
     pub distance: u16,
+    pub slot_index: u8,
 }
 
 /// Summary of a decoded two-way `SessionInfoNtf`.
@@ -442,6 +443,7 @@ impl UciMonitor {
                     mac: MacAddress::Short(m.mac_address.to_le_bytes()),
                     status: m.status,
                     distance: m.distance,
+                    slot_index: m.slot_index,
                 })
                 .collect(),
             SessionInfoNtfChild::ExtendedMacTwoWaySessionInfoNtf(e) => e
@@ -451,6 +453,7 @@ impl UciMonitor {
                     mac: MacAddress::Extended(m.mac_address.to_le_bytes()),
                     status: m.status,
                     distance: m.distance,
+                    slot_index: m.slot_index,
                 })
                 .collect(),
             _ => return None,

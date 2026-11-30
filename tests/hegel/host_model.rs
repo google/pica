@@ -21,20 +21,23 @@ use hegel::stateful::{Pool, machine, pool};
 use pdl_runtime::Packet;
 use pica::packets::uci::{
     self, AppConfigTlv, AppConfigTlvType, CapTlvType, ChannelNumber, ConfigParameter,
-    ConfigParameterId, Controlee, ControleeStatus, CoreDeviceResetCmd, CoreGetCapsInfoCmd,
-    CoreGetCapsInfoRsp, CoreGetConfigCmd, CoreGetConfigRsp, CoreGetDeviceInfoCmd,
-    CoreGetDeviceInfoRsp, CoreSetConfigCmd, CoreSetConfigRsp, CreditAvailability,
-    DataTransferNtfStatusCode, DeviceRole, DeviceType, DtAnchorActingRole, DtAnchorRangingRound,
-    GroupId, MacAddressMode, MultiNodeMode, MulticastUpdateStatus, RangingRoundUsage, ReasonCode,
-    ResetConfig, SessionDataCreditNtf, SessionDeinitCmd, SessionDeinitRsp, SessionGetAppConfigCmd,
-    SessionGetAppConfigRsp, SessionGetCountCmd, SessionGetRangingCountCmd,
-    SessionGetRangingCountRsp, SessionGetStateCmd, SessionGetStateRsp, SessionInitCmd,
-    SessionInitRsp, SessionSetAppConfigCmd, SessionSetAppConfigRsp, SessionStartCmd,
-    SessionStartRsp, SessionState, SessionStatusNtf, SessionStopCmd, SessionStopRsp, SessionType,
-    SessionUpdateControllerMulticastListCmd, SessionUpdateControllerMulticastListCmdPayload,
-    SessionUpdateControllerMulticastListRsp, SessionUpdateDtAnchorRangingRoundsCmd,
-    SessionUpdateDtAnchorRangingRoundsRsp, SessionUpdateDtTagRangingRoundsCmd,
-    SessionUpdateDtTagRangingRoundsRsp, Status, UpdateMulticastListAction,
+    ConfigParameterId, Controlee, Controlee_V2_0_16_Byte_Version, ControleeStatus,
+    CoreDeviceResetCmd, CoreGetCapsInfoCmd, CoreGetCapsInfoRsp, CoreGetConfigCmd, CoreGetConfigRsp,
+    CoreGetDeviceInfoCmd, CoreGetDeviceInfoRsp, CoreQueryTimeStampCmd, CoreQueryTimeStampRsp,
+    CoreSetConfigCmd, CoreSetConfigRsp, CreditAvailability, DataTransferNtfStatusCode, DeviceRole,
+    DeviceType, DtAnchorActingRole, DtAnchorRangingRound, GroupId, MacAddressMode, MultiNodeMode,
+    MulticastUpdateStatus, RangingRoundUsage, ReasonCode, ResetConfig, SessionDataCreditNtf,
+    SessionDeinitCmd, SessionDeinitRsp, SessionGetAppConfigCmd, SessionGetAppConfigRsp,
+    SessionGetCountCmd, SessionGetRangingCountCmd, SessionGetRangingCountRsp, SessionGetStateCmd,
+    SessionGetStateRsp, SessionInfoNtfConfig, SessionInitCmd, SessionInitRsp,
+    SessionSetAppConfigCmd, SessionSetAppConfigRsp, SessionStartCmd, SessionStartRsp, SessionState,
+    SessionStatusNtf, SessionStopCmd, SessionStopRsp, SessionType,
+    SessionUpdateControllerMulticastListCmd,
+    SessionUpdateControllerMulticastListCmd_2_0_16_Byte_Payload,
+    SessionUpdateControllerMulticastListCmdPayload, SessionUpdateControllerMulticastListRsp,
+    SessionUpdateDtAnchorRangingRoundsCmd, SessionUpdateDtAnchorRangingRoundsRsp,
+    SessionUpdateDtTagRangingRoundsCmd, SessionUpdateDtTagRangingRoundsRsp, Status,
+    UpdateMulticastListAction,
 };
 use pica::{AlreadyExists, Handle, MacAddress, Pica, RangingMeasurement};
 
@@ -59,7 +62,12 @@ enum SessionKind {
         peer_mac: MacAddress,
     },
     DlTdoaTag,
-    CccOrAliro,
+    CccOrAliro {
+        is_initiator: bool,
+        sts_index: u32,
+        peer_handle: Option<Handle>,
+        rounds: u32,
+    },
 }
 
 #[derive(Clone)]
@@ -83,6 +91,7 @@ struct HostModel {
     seen_handles: BTreeSet<Handle>,
     sessions: BTreeMap<(Handle, u32), SessionKind>,
     in_flight_data: BTreeMap<(Handle, u32), PendingDataTransfer>,
+    last_timestamp: BTreeMap<Handle, u64>,
     next_mac_suffix: u16,
 }
 
@@ -101,6 +110,7 @@ impl HostModel {
             seen_handles: BTreeSet::new(),
             sessions: BTreeMap::new(),
             in_flight_data: BTreeMap::new(),
+            last_timestamp: BTreeMap::new(),
             next_mac_suffix: 1,
         }
     }
@@ -155,6 +165,9 @@ impl HostModel {
                 .send_control(&mut self.pica, handle, CoreGetDeviceInfoCmd {}, self.now);
         let info: CoreGetDeviceInfoRsp = UciMonitor::decode_response(&info_pkts, handle);
         assert_eq!(info.status, Status::Ok);
+        assert_eq!(info.uci_version, 0x0002);
+        assert_eq!(info.mac_version, 0x0002);
+        assert_eq!(info.phy_version, 0x0002);
 
         let caps_pkts =
             self.monitor
@@ -166,11 +179,20 @@ impl HostModel {
                 .iter()
                 .any(|t| t.t == CapTlvType::SupportedFiraPhyVersionRange && t.v.len() == 4)
         );
+
+        let ts_pkts =
+            self.monitor
+                .send_control(&mut self.pica, handle, CoreQueryTimeStampCmd {}, self.now);
+        let ts: CoreQueryTimeStampRsp = UciMonitor::decode_response(&ts_pkts, handle);
+        assert_eq!(ts.status, Status::Ok);
+        assert_eq!(ts.timeStamp, 0);
+        self.last_timestamp.insert(handle, ts.timeStamp);
     }
 
     fn cleanup_device_sessions(&mut self, handle: Handle) {
         self.sessions.retain(|&(h, _), _| h != handle);
         self.in_flight_data.retain(|&(h, _), _| h != handle);
+        self.last_timestamp.remove(&handle);
     }
 
     fn sync_session_presence(&mut self) {
@@ -969,6 +991,27 @@ impl HostModel {
         if tc.draw(gs::booleans()) {
             let session_type =
                 tc.draw(gs::sampled_from(vec![SessionType::Ccc, SessionType::Aliro]));
+            let init_time_us = tc.draw(gs::integers::<u64>().min_value(1).max_value(50_000));
+            let sts_index = tc.draw(gs::integers::<u32>().min_value(1).max_value(1_000));
+            let common_tlvs = vec![
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::MultiNodeMode,
+                    v: vec![MultiNodeMode::OneToMany as u8],
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::SessionInfoNtfConfig,
+                    v: vec![SessionInfoNtfConfig::Enable as u8],
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::StsIndex,
+                    v: sts_index.to_le_bytes().to_vec(),
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::UwbInitiationTime,
+                    v: init_time_us.to_le_bytes().to_vec(),
+                },
+            ];
+
             let init_pkts = self.monitor.send_control(
                 &mut self.pica,
                 handle,
@@ -982,21 +1025,17 @@ impl HostModel {
                 UciMonitor::decode_response::<SessionInitRsp>(&init_pkts, handle).status,
                 Status::Ok
             );
+            let mut init_tlvs = vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::DeviceRole,
+                v: vec![DeviceRole::Initiator as u8],
+            }];
+            init_tlvs.extend(common_tlvs.clone());
             let cfg_pkts = self.monitor.send_control(
                 &mut self.pica,
                 handle,
                 SessionSetAppConfigCmd {
                     session_token: session_id,
-                    tlvs: vec![
-                        AppConfigTlv {
-                            cfg_id: AppConfigTlvType::DeviceRole,
-                            v: vec![DeviceRole::Initiator as u8],
-                        },
-                        AppConfigTlv {
-                            cfg_id: AppConfigTlvType::MultiNodeMode,
-                            v: vec![MultiNodeMode::OneToOne as u8],
-                        },
-                    ],
+                    tlvs: init_tlvs,
                 },
                 self.now,
             );
@@ -1004,6 +1043,36 @@ impl HostModel {
                 UciMonitor::decode_response::<SessionSetAppConfigRsp>(&cfg_pkts, handle).status,
                 Status::Ok
             );
+            let get_pkts = self.monitor.send_control(
+                &mut self.pica,
+                handle,
+                SessionGetAppConfigCmd {
+                    session_token: session_id,
+                    app_cfg: vec![
+                        AppConfigTlvType::CccUwbTime0,
+                        AppConfigTlvType::CccLastIndexUsed,
+                    ],
+                },
+                self.now,
+            );
+            let get_rsp: SessionGetAppConfigRsp = UciMonitor::decode_response(&get_pkts, handle);
+            assert_eq!(get_rsp.status, Status::Ok);
+            assert_eq!(get_rsp.tlvs.len(), 2);
+            assert_eq!(
+                get_rsp.tlvs.first().map(|t| (t.cfg_id, t.v.as_slice())),
+                Some((
+                    AppConfigTlvType::CccUwbTime0,
+                    init_time_us.to_le_bytes().as_slice()
+                ))
+            );
+            assert_eq!(
+                get_rsp.tlvs.get(1).map(|t| (t.cfg_id, t.v.as_slice())),
+                Some((
+                    AppConfigTlvType::CccLastIndexUsed,
+                    0u32.to_le_bytes().as_slice()
+                ))
+            );
+
             let start_pkts = self.monitor.send_control(
                 &mut self.pica,
                 handle,
@@ -1014,8 +1083,86 @@ impl HostModel {
                 UciMonitor::decode_response::<SessionStartRsp>(&start_pkts, handle).status,
                 Status::Ok
             );
-            self.sessions
-                .insert((handle, session_id), SessionKind::CccOrAliro);
+
+            let peer_candidates: Vec<Handle> = self
+                .live_devices
+                .iter()
+                .copied()
+                .filter(|&h| h != handle && !self.monitor.has_session(h, session_id))
+                .collect();
+            let paired_peer = if !peer_candidates.is_empty() {
+                let peer = tc.draw(gs::sampled_from(peer_candidates));
+                self.estimator.insert(handle, peer, SAMPLE_MEASUREMENT);
+                self.estimator.insert(peer, handle, SAMPLE_MEASUREMENT);
+                let p_init = self.monitor.send_control(
+                    &mut self.pica,
+                    peer,
+                    SessionInitCmd {
+                        session_id,
+                        session_type,
+                    },
+                    self.now,
+                );
+                assert_eq!(
+                    UciMonitor::decode_response::<SessionInitRsp>(&p_init, peer).status,
+                    Status::Ok
+                );
+                let mut resp_tlvs = vec![
+                    AppConfigTlv {
+                        cfg_id: AppConfigTlvType::DeviceRole,
+                        v: vec![DeviceRole::Responder as u8],
+                    },
+                    AppConfigTlv {
+                        cfg_id: AppConfigTlvType::ResponderSlotIndex,
+                        v: vec![1],
+                    },
+                ];
+                resp_tlvs.extend(common_tlvs);
+                let p_cfg = self.monitor.send_control(
+                    &mut self.pica,
+                    peer,
+                    SessionSetAppConfigCmd {
+                        session_token: session_id,
+                        tlvs: resp_tlvs,
+                    },
+                    self.now,
+                );
+                assert_eq!(
+                    UciMonitor::decode_response::<SessionSetAppConfigRsp>(&p_cfg, peer).status,
+                    Status::Ok
+                );
+                let p_start = self.monitor.send_control(
+                    &mut self.pica,
+                    peer,
+                    SessionStartCmd { session_id },
+                    self.now,
+                );
+                assert_eq!(
+                    UciMonitor::decode_response::<SessionStartRsp>(&p_start, peer).status,
+                    Status::Ok
+                );
+                self.sessions.insert(
+                    (peer, session_id),
+                    SessionKind::CccOrAliro {
+                        is_initiator: false,
+                        sts_index,
+                        peer_handle: Some(handle),
+                        rounds: 0,
+                    },
+                );
+                Some(peer)
+            } else {
+                None
+            };
+            self.sessions.insert(
+                (handle, session_id),
+                SessionKind::CccOrAliro {
+                    is_initiator: true,
+                    sts_index,
+                    peer_handle: paired_peer,
+                    rounds: 0,
+                },
+            );
         } else {
             let init_pkts = self.monitor.send_control(
                 &mut self.pica,
@@ -1059,6 +1206,31 @@ impl HostModel {
                 UciMonitor::decode_response::<SessionSetAppConfigRsp>(&cfg_pkts, handle).status,
                 Status::Ok
             );
+            let unconfigured_start = self.monitor.send_control(
+                &mut self.pica,
+                handle,
+                SessionStartCmd { session_id },
+                self.now,
+            );
+            assert_eq!(
+                UciMonitor::decode_response::<SessionStartRsp>(&unconfigured_start, handle).status,
+                Status::Ok
+            );
+            let start_err = unconfigured_start
+                .iter()
+                .filter_map(|(h, bytes)| {
+                    (*h == handle)
+                        .then(|| SessionStatusNtf::decode_full(bytes).ok())
+                        .flatten()
+                })
+                .next()
+                .expect("expected SessionStatusNtf on DT-Anchor start without rounds");
+            assert_eq!(start_err.session_state, SessionState::SessionStateIdle);
+            assert_eq!(
+                start_err.reason_code,
+                ReasonCode::ErrorDtAnchorRangingRoundsNotConfigured
+            );
+
             let empty_pkts = self.monitor.send_control(
                 &mut self.pica,
                 handle,
@@ -1075,6 +1247,29 @@ impl HostModel {
                 )
                 .status,
                 Status::InvalidParam
+            );
+            let overflow_rounds: Vec<DtAnchorRangingRound> = (0u8..17)
+                .map(|round_index| DtAnchorRangingRound {
+                    round_index,
+                    role: DtAnchorActingRole::Initiator,
+                })
+                .collect();
+            let overflow_pkts = self.monitor.send_control(
+                &mut self.pica,
+                handle,
+                SessionUpdateDtAnchorRangingRoundsCmd {
+                    session_token: session_id,
+                    ranging_rounds: overflow_rounds,
+                },
+                self.now,
+            );
+            assert_eq!(
+                UciMonitor::decode_response::<SessionUpdateDtAnchorRangingRoundsRsp>(
+                    &overflow_pkts,
+                    handle
+                )
+                .status,
+                Status::ErrorNumberOfActiveRangingRoundsExceeded
             );
             let valid_pkts = self.monitor.send_control(
                 &mut self.pica,
@@ -1165,19 +1360,68 @@ impl HostModel {
             assert_eq!(core_rsp.status, Status::Rejected);
         } else {
             let low_power = tc.draw(gs::integers::<u8>().min_value(0).max_value(1));
+            let use_default_reset = tc.draw(gs::booleans());
+            let include_readonly = tc.draw(gs::booleans());
+            let mut parameters = vec![ConfigParameter {
+                id: ConfigParameterId::LowPowerMode,
+                value: if use_default_reset {
+                    vec![]
+                } else {
+                    vec![low_power]
+                },
+            }];
+            if include_readonly {
+                parameters.push(ConfigParameter {
+                    id: ConfigParameterId::DeviceState,
+                    value: vec![0],
+                });
+            }
             let core_pkts = self.monitor.send_control(
                 &mut self.pica,
                 handle,
-                CoreSetConfigCmd {
-                    parameters: vec![ConfigParameter {
-                        id: ConfigParameterId::LowPowerMode,
-                        value: vec![low_power],
-                    }],
-                },
+                CoreSetConfigCmd { parameters },
                 self.now,
             );
             let core_rsp: CoreSetConfigRsp = UciMonitor::decode_response(&core_pkts, handle);
-            assert_eq!(core_rsp.status, Status::Ok);
+            if include_readonly {
+                assert_eq!(core_rsp.status, Status::InvalidParam);
+                assert_eq!(core_rsp.parameters.len(), 1);
+                assert_eq!(
+                    core_rsp.parameters.first().map(|p| (p.id, p.status)),
+                    Some((ConfigParameterId::DeviceState, Status::ReadOnly))
+                );
+            } else {
+                assert_eq!(core_rsp.status, Status::Ok);
+                assert!(core_rsp.parameters.is_empty());
+            }
+
+            let expected_low_power = if use_default_reset { 1 } else { low_power };
+            let get_pkts = self.monitor.send_control(
+                &mut self.pica,
+                handle,
+                CoreGetConfigCmd {
+                    parameter_ids: vec![ConfigParameterId::LowPowerMode],
+                },
+                self.now,
+            );
+            let get_rsp: CoreGetConfigRsp = UciMonitor::decode_response(&get_pkts, handle);
+            assert_eq!(get_rsp.status, Status::Ok);
+            assert_eq!(
+                get_rsp.parameters.first().map(|p| p.value.as_slice()),
+                Some([expected_low_power].as_slice())
+            );
+
+            let rfu_core_id = ConfigParameterId::try_from(0x7F).expect("RFU config parameter id");
+            let bad_get = self.monitor.send_control(
+                &mut self.pica,
+                handle,
+                CoreGetConfigCmd {
+                    parameter_ids: vec![rfu_core_id],
+                },
+                self.now,
+            );
+            let bad_rsp: CoreGetConfigRsp = UciMonitor::decode_response(&bad_get, handle);
+            assert_eq!(bad_rsp.status, Status::InvalidParam);
         }
     }
 
@@ -1222,7 +1466,7 @@ impl HostModel {
     fn negative_lifecycle_and_config_probe(&mut self, tc: TestCase) {
         let handle = *tc.draw(self.devices.values_reusable());
         let missing_id = 0xDEAD_BEEF;
-        match tc.draw(gs::integers::<u8>().min_value(0).max_value(7)) {
+        match tc.draw(gs::integers::<u8>().min_value(0).max_value(10)) {
             0 => {
                 let pkts = self.monitor.send_control(
                     &mut self.pica,
@@ -1368,6 +1612,148 @@ impl HostModel {
                     Status::Ok
                 );
             }
+            7 => {
+                let set_pkts = self.monitor.send_control(
+                    &mut self.pica,
+                    handle,
+                    SessionSetAppConfigCmd {
+                        session_token: missing_id,
+                        tlvs: vec![],
+                    },
+                    self.now,
+                );
+                assert_eq!(
+                    UciMonitor::decode_response::<SessionSetAppConfigRsp>(&set_pkts, handle).status,
+                    Status::ErrorSessionNotExist
+                );
+                let get_pkts = self.monitor.send_control(
+                    &mut self.pica,
+                    handle,
+                    SessionGetAppConfigCmd {
+                        session_token: missing_id,
+                        app_cfg: vec![],
+                    },
+                    self.now,
+                );
+                assert_eq!(
+                    UciMonitor::decode_response::<SessionGetAppConfigRsp>(&get_pkts, handle).status,
+                    Status::ErrorSessionNotExist
+                );
+                let cnt_pkts = self.monitor.send_control(
+                    &mut self.pica,
+                    handle,
+                    SessionGetRangingCountCmd {
+                        session_id: missing_id,
+                    },
+                    self.now,
+                );
+                assert_eq!(
+                    UciMonitor::decode_response::<SessionGetRangingCountRsp>(&cnt_pkts, handle)
+                        .status,
+                    Status::ErrorSessionNotExist
+                );
+            }
+            8 => {
+                let dev_sessions: Vec<u32> = self
+                    .monitor
+                    .device(handle)
+                    .map(|d| d.sessions.keys().copied().collect())
+                    .unwrap_or_default();
+                tc.assume(!dev_sessions.is_empty());
+                let sid = tc.draw(gs::sampled_from(dev_sessions));
+                let all_pkts = self.monitor.send_control(
+                    &mut self.pica,
+                    handle,
+                    SessionGetAppConfigCmd {
+                        session_token: sid,
+                        app_cfg: vec![],
+                    },
+                    self.now,
+                );
+                let all_rsp: SessionGetAppConfigRsp =
+                    UciMonitor::decode_response(&all_pkts, handle);
+                assert_eq!(all_rsp.status, Status::Ok);
+                assert!(
+                    all_rsp
+                        .tlvs
+                        .iter()
+                        .any(|t| t.cfg_id == AppConfigTlvType::DeviceRole)
+                );
+
+                let rfu_app_id = AppConfigTlvType::try_from(0x7F).expect("RFU app config id");
+                let bad_pkts = self.monitor.send_control(
+                    &mut self.pica,
+                    handle,
+                    SessionGetAppConfigCmd {
+                        session_token: sid,
+                        app_cfg: vec![rfu_app_id],
+                    },
+                    self.now,
+                );
+                let bad_rsp: SessionGetAppConfigRsp =
+                    UciMonitor::decode_response(&bad_pkts, handle);
+                assert_eq!(bad_rsp.status, Status::InvalidParam);
+                assert_eq!(
+                    bad_rsp.tlvs.first().map(|t| (t.cfg_id, t.v.len())),
+                    Some((rfu_app_id, 0))
+                );
+            }
+            9 => {
+                let o2m_controllers: Vec<(Handle, u32)> = self
+                    .sessions
+                    .iter()
+                    .filter_map(|(&(h, sid), kind)| match kind {
+                        SessionKind::Twr {
+                            is_controller: true,
+                            multi_node: MultiNodeMode::OneToMany,
+                            mac_mode: MacAddressMode::Mode0,
+                            ..
+                        } if self.monitor.has_session(h, sid) => Some((h, sid)),
+                        _ => None,
+                    })
+                    .collect();
+                tc.assume(!o2m_controllers.is_empty());
+                let (ctrl_h, sid) = tc.draw(gs::sampled_from(o2m_controllers));
+                let short_address = self.alloc_short_mac();
+                let payload = SessionUpdateControllerMulticastListCmd_2_0_16_Byte_Payload {
+                    controlees: vec![Controlee_V2_0_16_Byte_Version {
+                        short_address,
+                        subsession_id: 1,
+                        subsession_key: [0x5A; 16],
+                    }],
+                }
+                .encode_to_vec()
+                .expect("encode 16B sub-session key payload");
+                let pkts = self.monitor.send_control(
+                    &mut self.pica,
+                    ctrl_h,
+                    SessionUpdateControllerMulticastListCmd {
+                        session_token: sid,
+                        action: UpdateMulticastListAction::AddControleeWithShortSubSessionKey,
+                        payload,
+                    },
+                    self.now,
+                );
+                let rsp: SessionUpdateControllerMulticastListRsp =
+                    UciMonitor::decode_response(&pkts, ctrl_h);
+                assert_eq!(rsp.status, Status::Failed);
+                let ntf = pkts
+                    .iter()
+                    .filter_map(|(h, bytes)| {
+                        (*h == ctrl_h)
+                            .then(|| UciMonitor::decode_multicast_ntf(bytes))
+                            .flatten()
+                    })
+                    .next()
+                    .expect("expected multicast NTF for unsupported sub-session key");
+                assert_eq!(
+                    ntf.controlee_status,
+                    vec![ControleeStatus {
+                        mac_address: short_address,
+                        status: MulticastUpdateStatus::ErrorSubSessionKeyNotApplicable,
+                    }]
+                );
+            }
             _ => {
                 let temp_id = 0x7000_0002;
                 tc.assume(!self.monitor.has_session(handle, temp_id));
@@ -1391,7 +1777,7 @@ impl HostModel {
         let packets = self.monitor.observe_drain(&mut self.pica);
         for &(handle, ref bytes) in &packets {
             if let Some((token, is_dl_tdoa)) = UciMonitor::session_info_ntf(bytes)
-                && let Some(kind) = self.sessions.get(&(handle, token))
+                && let Some(kind) = self.sessions.get(&(handle, token)).copied()
             {
                 match kind {
                     SessionKind::DlTdoaTag => {
@@ -1414,9 +1800,9 @@ impl HostModel {
                         assert_eq!(summary.session_token, token);
                         assert!(summary.current_ranging_interval > 0);
                         let live_expected =
-                            self.estimator.get(handle, *peer_handle).map(|m| m.range);
+                            self.estimator.get(handle, peer_handle).map(|m| m.range);
                         let allowed: Vec<MacAddress> = controlees
-                            .get(..*controlee_len)
+                            .get(..controlee_len)
                             .unwrap_or(&[])
                             .iter()
                             .flatten()
@@ -1438,17 +1824,17 @@ impl HostModel {
                                 }
                             }
                         }
-                        if *is_controller
+                        if is_controller
                             && let Some(expected_range) = live_expected
-                            && *max_measurements == 0
-                            && allowed.contains(peer_mac)
+                            && max_measurements == 0
+                            && allowed.contains(&peer_mac)
                             && self
                                 .monitor
-                                .device(*peer_handle)
+                                .device(peer_handle)
                                 .and_then(|d| d.sessions.get(&token))
                                 .is_some_and(|s| s.state == SessionState::SessionStateActive)
                             && matches!(
-                                self.sessions.get(&(*peer_handle, token)),
+                                self.sessions.get(&(peer_handle, token)),
                                 Some(SessionKind::Twr {
                                     is_controller: false,
                                     peer_handle: back_peer,
@@ -1456,13 +1842,68 @@ impl HostModel {
                                 }) if *back_peer == handle
                             )
                             && let Some(peer_meas) =
-                                summary.measurements.iter().find(|m| m.mac == *peer_mac)
+                                summary.measurements.iter().find(|m| m.mac == peer_mac)
                         {
                             assert_eq!(peer_meas.status, Status::Ok);
                             assert_eq!(peer_meas.distance, expected_range);
                         }
                     }
-                    SessionKind::CccOrAliro => {}
+                    SessionKind::CccOrAliro {
+                        is_initiator,
+                        peer_handle,
+                        ..
+                    } => {
+                        let summary = UciMonitor::decode_two_way_ntf(bytes)
+                            .expect("CccOrAliro session should emit TwoWay SessionInfoNtf");
+                        assert_eq!(summary.session_token, token);
+                        assert!(summary.current_ranging_interval > 0);
+                        let expected_slot = if is_initiator { 1 } else { 0 };
+                        for meas in &summary.measurements {
+                            assert_eq!(meas.mac, MacAddress::Short([0, 0]));
+                            assert_eq!(meas.slot_index, expected_slot);
+                            assert!(matches!(meas.status, Status::Ok | Status::RangingRxTimeout));
+                        }
+                        if is_initiator
+                            && let Some(peer) = peer_handle
+                            && let Some(expected_local) = self.estimator.get(handle, peer)
+                            && self.estimator.get(peer, handle).is_some()
+                            && self
+                                .monitor
+                                .device(peer)
+                                .and_then(|d| d.sessions.get(&token))
+                                .is_some_and(|s| s.state == SessionState::SessionStateActive)
+                            && matches!(
+                                self.sessions.get(&(peer, token)),
+                                Some(SessionKind::CccOrAliro {
+                                    is_initiator: false,
+                                    peer_handle: Some(back),
+                                    ..
+                                }) if *back == handle
+                            )
+                            && self
+                                .sessions
+                                .iter()
+                                .filter(|&(&(_, sid), k)| {
+                                    sid == token && matches!(k, SessionKind::CccOrAliro { .. })
+                                })
+                                .count()
+                                == 2
+                        {
+                            assert_eq!(summary.measurements.len(), 1);
+                            let meas = summary
+                                .measurements
+                                .first()
+                                .expect("paired CCC initiator measurement");
+                            assert_eq!(meas.status, Status::Ok);
+                            assert_eq!(meas.slot_index, 1);
+                            assert_eq!(meas.distance, expected_local.range);
+                        }
+                        if let Some(SessionKind::CccOrAliro { rounds, .. }) =
+                            self.sessions.get_mut(&(handle, token))
+                        {
+                            *rounds += 1;
+                        }
+                    }
                 }
             } else if let Some(rcv) = UciMonitor::decode_data_rcv(bytes) {
                 let sender_match = self
@@ -1527,6 +1968,20 @@ impl HostModel {
         );
         let cfg_rsp: CoreGetConfigRsp = UciMonitor::decode_response(&cfg_pkts, handle);
         assert_eq!(cfg_rsp.status, Status::Ok);
+
+        let ts_pkts =
+            self.monitor
+                .send_control(&mut self.pica, handle, CoreQueryTimeStampCmd {}, self.now);
+        let ts_rsp: CoreQueryTimeStampRsp = UciMonitor::decode_response(&ts_pkts, handle);
+        assert_eq!(ts_rsp.status, Status::Ok);
+        if let Some(&prev_ts) = self.last_timestamp.get(&handle) {
+            assert!(
+                ts_rsp.timeStamp >= prev_ts,
+                "UWBS timestamp went backwards: {} < {prev_ts}",
+                ts_rsp.timeStamp
+            );
+        }
+        self.last_timestamp.insert(handle, ts_rsp.timeStamp);
         let session_ids: Vec<u32> = self
             .monitor
             .device(handle)
@@ -1554,6 +2009,36 @@ impl HostModel {
             let cnt_rsp: SessionGetRangingCountRsp = UciMonitor::decode_response(&cnt_pkts, handle);
             self.monitor
                 .observe_ranging_count(handle, session_id, &cnt_rsp);
+
+            if let Some(SessionKind::CccOrAliro {
+                sts_index, rounds, ..
+            }) = self.sessions.get(&(handle, session_id)).copied()
+            {
+                let sts_pkts = self.monitor.send_control(
+                    &mut self.pica,
+                    handle,
+                    SessionGetAppConfigCmd {
+                        session_token: session_id,
+                        app_cfg: vec![AppConfigTlvType::CccLastIndexUsed],
+                    },
+                    self.now,
+                );
+                let sts_rsp: SessionGetAppConfigRsp =
+                    UciMonitor::decode_response(&sts_pkts, handle);
+                assert_eq!(sts_rsp.status, Status::Ok);
+                let expected_sts = if rounds == 0 {
+                    0
+                } else {
+                    sts_index.wrapping_add(rounds - 1)
+                };
+                assert_eq!(
+                    sts_rsp.tlvs.first().map(|t| (t.cfg_id, t.v.as_slice())),
+                    Some((
+                        AppConfigTlvType::CccLastIndexUsed,
+                        expected_sts.to_le_bytes().as_slice()
+                    ))
+                );
+            }
         }
     }
 }
