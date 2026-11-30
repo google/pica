@@ -818,6 +818,15 @@ impl HostModel {
             return;
         }
 
+        if action == UpdateMulticastListAction::AddControlee
+            && !batch.is_empty()
+            && controlee_len >= 8
+        {
+            assert_eq!(rsp.status, Status::ErrorMulticastListFull);
+            assert!(rsp.controlee_status.is_empty());
+            return;
+        }
+
         let mut expected_status = Status::Ok;
         let mut active_removed_ntf = Vec::new();
         let expected_rsp: Vec<ControleeStatus> = batch
@@ -836,7 +845,7 @@ impl HostModel {
                             expected_status = Status::Failed;
                             MulticastUpdateStatus::ErrorAddressAlreadyPresent
                         } else if controlee_len >= 8 {
-                            expected_status = Status::ErrorMulticastListFull;
+                            expected_status = Status::Failed;
                             MulticastUpdateStatus::ErrorMulticastListFull
                         } else {
                             if let Some(slot) = controlees.get_mut(controlee_len) {
@@ -882,7 +891,11 @@ impl HostModel {
             .collect();
 
         assert_eq!(rsp.status, expected_status);
-        assert_eq!(rsp.controlee_status, expected_rsp);
+        if expected_status == Status::Ok {
+            assert!(rsp.controlee_status.is_empty());
+        } else {
+            assert_eq!(rsp.controlee_status, expected_rsp);
+        }
 
         if !active_removed_ntf.is_empty() {
             let ntf = pkts
