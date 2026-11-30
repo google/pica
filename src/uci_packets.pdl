@@ -375,6 +375,7 @@ enum PsduDataRate : 8 {
     DATA_RATE_7M80 = 0x01,
     DATA_RATE_27M2 = 0x02,
     DATA_RATE_31M2 = 0x03,
+    DATA_RATE_850K = 0x04,
 }
 
 enum PreambleDuration : 8 {

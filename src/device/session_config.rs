@@ -184,6 +184,18 @@ impl Device {
             .tlvs
             .iter()
             .any(|cfg| cfg.cfg_id == AppConfigTlvType::StsIndex);
+        let has_near = cmd
+            .tlvs
+            .iter()
+            .any(|cfg| cfg.cfg_id == AppConfigTlvType::NearProximityConfig);
+        let has_far = cmd
+            .tlvs
+            .iter()
+            .any(|cfg| cfg.cfg_id == AppConfigTlvType::FarProximityConfig);
+        let has_ranging_duration = cmd
+            .tlvs
+            .iter()
+            .any(|cfg| cfg.cfg_id == AppConfigTlvType::RangingDuration);
         // Defer DeviceMacAddress and DstMacAddress so MacAddressMode and
         // NumberOfControlees take effect first regardless of TLV order in the command.
         let (deferred_tlvs, immediate_tlvs): (Vec<_>, Vec<_>) =
@@ -201,6 +213,41 @@ impl Device {
                     status: uci::Status::InvalidParam,
                 }),
             }
+        }
+
+        if !app_config.has_valid_proximity_bounds()
+            && !invalid_parameters.iter().any(|p| {
+                matches!(
+                    p.cfg_id,
+                    AppConfigTlvType::NearProximityConfig | AppConfigTlvType::FarProximityConfig
+                )
+            })
+        {
+            if has_near {
+                invalid_parameters.push(AppConfigStatus {
+                    cfg_id: AppConfigTlvType::NearProximityConfig,
+                    status: uci::Status::InvalidParam,
+                });
+            }
+            if has_far {
+                invalid_parameters.push(AppConfigStatus {
+                    cfg_id: AppConfigTlvType::FarProximityConfig,
+                    status: uci::Status::InvalidParam,
+                });
+            }
+        }
+
+        if session.state == SessionState::SessionStateActive
+            && has_ranging_duration
+            && app_config.ranging_duration() == 0
+            && !invalid_parameters
+                .iter()
+                .any(|p| p.cfg_id == AppConfigTlvType::RangingDuration)
+        {
+            invalid_parameters.push(AppConfigStatus {
+                cfg_id: AppConfigTlvType::RangingDuration,
+                status: uci::Status::InvalidParam,
+            });
         }
 
         if !app_config.has_mandatory_parameters() {

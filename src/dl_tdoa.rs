@@ -124,7 +124,7 @@ impl AppConfig {
 
     pub fn dl_tdoa_anchor_location(&self) -> Option<DlTdoaAnchorLocation> {
         self.get(uci::AppConfigTlvType::DlTdoaAnchorLocation)
-            .and_then(|bytes| DlTdoaAnchorLocation::parse(bytes).ok().flatten())
+            .and_then(|bytes| DlTdoaAnchorLocation::parse(&bytes).ok().flatten())
     }
 
     pub fn dl_tdoa_includes_active_ranging_rounds(&self) -> bool {
@@ -134,7 +134,7 @@ impl AppConfig {
 
     pub fn dl_tdoa_tx_timestamp_conf(&self) -> uci::DlTdoaTxTimestampConf {
         self.get(uci::AppConfigTlvType::DlTdoaTxTimestampConf)
-            .and_then(|bytes| uci::DlTdoaTxTimestampConf::decode_full(bytes).ok())
+            .and_then(|bytes| uci::DlTdoaTxTimestampConf::decode_full(&bytes).ok())
             .unwrap_or(DEFAULT_DL_TDOA_TX_TIMESTAMP_CONF)
     }
 
