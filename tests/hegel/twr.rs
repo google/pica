@@ -18,9 +18,10 @@ use hegel::TestCase;
 use hegel::generators as gs;
 use pdl_runtime::Packet;
 use pica::packets::uci::{
-    self, AoaResultReq, AppConfigTlv, AppConfigTlvType, DeviceRole, DeviceType,
-    ExtendedMacTwoWaySessionInfoNtf, MacAddressMode, RssiReporting, SessionInfoNtfConfig,
-    SessionType, ShortMacTwoWaySessionInfoNtf,
+    self, AoaResultReq, AppConfigTlv, AppConfigTlvType, CoreDeviceStatusNtf, DeviceRole,
+    DeviceState, DeviceType, ExtendedMacTwoWaySessionInfoNtf, MacAddressMode, RssiReporting,
+    SessionGetRangingCountCmd, SessionGetRangingCountRsp, SessionInfoNtfConfig, SessionState,
+    SessionStatusNtf, SessionStopCmd, SessionStopRsp, SessionType, ShortMacTwoWaySessionInfoNtf,
 };
 use pica::{Handle, MacAddress, RangingMeasurement};
 
@@ -523,4 +524,109 @@ fn twr_aoa_disabled_falls_back_to_proximity_or_silence() {
         harness.stop_and_deinit_session(controller, session_id);
         harness.stop_and_deinit_session(controlee, session_id);
     }
+}
+
+#[hegel::test]
+fn session_sequence_number_persists_across_stop_and_restart(tc: TestCase) {
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let rounds_before = tc.draw(gs::integers::<u32>().min_value(1).max_value(4));
+    let rounds_after = tc.draw(gs::integers::<u32>().min_value(1).max_value(4));
+    let mac_mode = tc.draw(gs::sampled_from(vec![
+        MacAddressMode::Mode0,
+        MacAddressMode::Mode2,
+    ]));
+
+    let (controller_mac, controlee_mac) = twr_mac_pair(mac_mode, 5, 6);
+    let estimator = PairwiseEstimator::default();
+    let mut harness = PicaHarness::new(Box::new(estimator.clone()));
+    let controller = harness.add_reset_device();
+    let controlee = harness.add_reset_device();
+    let sample = RangingMeasurement {
+        range: 120,
+        azimuth: 10,
+        elevation: -5,
+    };
+    estimator.insert(controller, controlee, sample);
+    estimator.insert(controlee, controller, sample);
+
+    harness.init_and_configure(
+        controller,
+        session_id,
+        SessionType::FiraRangingSession,
+        twr_session_tlvs(
+            DeviceRole::Initiator,
+            DeviceType::Controller,
+            mac_mode,
+            controller_mac,
+            controlee_mac,
+            55,
+            vec![],
+        ),
+    );
+    harness.init_and_configure(
+        controlee,
+        session_id,
+        SessionType::FiraRangingSession,
+        twr_session_tlvs(
+            DeviceRole::Responder,
+            DeviceType::Controlee,
+            mac_mode,
+            controlee_mac,
+            controller_mac,
+            55,
+            vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::SessionInfoNtfConfig,
+                v: vec![SessionInfoNtfConfig::Disable as u8],
+            }],
+        ),
+    );
+
+    harness.start_session(controlee, session_id);
+    harness.start_session(controller, session_id);
+
+    let next_seq = |h: &mut PicaHarness| -> u32 {
+        if mac_mode == MacAddressMode::Mode0 {
+            h.tick_until::<ShortMacTwoWaySessionInfoNtf>(controller)
+                .sequence_number
+        } else {
+            h.tick_until::<ExtendedMacTwoWaySessionInfoNtf>(controller)
+                .sequence_number
+        }
+    };
+
+    for expected_seq in 0..rounds_before {
+        assert_eq!(next_seq(&mut harness), expected_seq);
+    }
+
+    harness.send_control(controller, SessionStopCmd { session_id });
+    assert_eq!(
+        harness.pop::<SessionStopRsp>(controller).status,
+        uci::Status::Ok
+    );
+    assert_eq!(
+        harness.pop::<SessionStatusNtf>(controller).session_state,
+        SessionState::SessionStateIdle
+    );
+    assert_eq!(
+        harness.pop::<CoreDeviceStatusNtf>(controller).device_state,
+        DeviceState::DeviceStateReady
+    );
+
+    harness.send_control(controller, SessionGetRangingCountCmd { session_id });
+    let stopped_cnt = harness.pop::<SessionGetRangingCountRsp>(controller);
+    assert_eq!(stopped_cnt.status, uci::Status::Ok);
+    assert_eq!(stopped_cnt.count, 0);
+
+    harness.start_session(controller, session_id);
+    for offset in 0..rounds_after {
+        assert_eq!(next_seq(&mut harness), rounds_before + offset);
+    }
+
+    harness.send_control(controller, SessionGetRangingCountCmd { session_id });
+    let restarted_cnt = harness.pop::<SessionGetRangingCountRsp>(controller);
+    assert_eq!(restarted_cnt.status, uci::Status::Ok);
+    assert_eq!(restarted_cnt.count, rounds_after);
+
+    harness.stop_and_deinit_session(controller, session_id);
+    harness.stop_and_deinit_session(controlee, session_id);
 }

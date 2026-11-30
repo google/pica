@@ -331,9 +331,10 @@ impl UciMonitor {
                         "SessionInfoNtf emitted for non-active session {token}"
                     );
                     if let Some(prev_seq) = sess.last_sequence_number {
-                        assert!(
-                            seq > prev_seq,
-                            "SessionInfoNtf sequence_number did not advance: {seq} <= {prev_seq}"
+                        assert_eq!(
+                            seq,
+                            prev_seq.wrapping_add(1),
+                            "SessionInfoNtf sequence_number did not advance by 1: {prev_seq} -> {seq}"
                         );
                     }
                     sess.last_sequence_number = Some(seq);
@@ -522,7 +523,6 @@ impl UciMonitor {
             });
             sess.state = next_state;
             if next_state == SessionStateIdle {
-                sess.last_sequence_number = None;
                 sess.ranging_reports = 0;
             }
         }

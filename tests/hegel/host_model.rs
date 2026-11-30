@@ -1446,6 +1446,15 @@ impl HostModel {
             );
             let rsp: SessionStopRsp = UciMonitor::decode_response(&pkts, handle);
             assert_eq!(rsp.status, Status::Ok);
+        } else if !is_active && tc.draw(gs::booleans()) {
+            let pkts = self.monitor.send_control(
+                &mut self.pica,
+                handle,
+                SessionStartCmd { session_id },
+                self.now,
+            );
+            let rsp: SessionStartRsp = UciMonitor::decode_response(&pkts, handle);
+            assert_eq!(rsp.status, Status::Ok);
         } else {
             let pkts = self.monitor.send_control(
                 &mut self.pica,

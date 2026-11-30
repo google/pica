@@ -301,7 +301,7 @@ fn finish_twr_round(
 
         if let Some(packet) = ntf_packet {
             local_packets.push(packet);
-            session.sequence_number += 1;
+            session.sequence_number = session.sequence_number.wrapping_add(1);
         }
     }
 
