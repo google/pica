@@ -1,0 +1,372 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use hegel::TestCase;
+use hegel::generators as gs;
+use pica::MacAddress;
+use pica::packets::uci::{
+    self, AppConfigTlv, AppConfigTlvType, DeviceRole, DeviceType, MacAddressMode, PsduDataRate,
+    ReasonCode, ScheduleMode, SessionGetAppConfigCmd, SessionGetAppConfigRsp,
+    SessionSetAppConfigCmd, SessionSetAppConfigRsp, SessionStartCmd, SessionStartRsp, SessionState,
+    SessionStatusNtf, SessionType, ShortMacTwoWaySessionInfoNtf,
+};
+
+use crate::common::{FixedEstimator, PicaHarness};
+use crate::config::{SAMPLE_MEASUREMENT, twr_session_tlvs};
+
+fn setup_idle_controller(session_id: u32, schedule_mode: ScheduleMode) -> (PicaHarness, usize) {
+    let mut harness = PicaHarness::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+    let handle = harness.add_reset_device();
+    let mut tlvs = twr_session_tlvs(
+        DeviceRole::Initiator,
+        DeviceType::Controller,
+        MacAddressMode::Mode0,
+        MacAddress::Short([0x10, 0x01]),
+        MacAddress::Short([0x20, 0x02]),
+        200,
+        vec![],
+    );
+    for tlv in &mut tlvs {
+        if tlv.cfg_id == AppConfigTlvType::ScheduleMode {
+            tlv.v = vec![schedule_mode as u8];
+        }
+    }
+    harness.init_and_configure(handle, session_id, SessionType::FiraRangingSession, tlvs);
+    (harness, handle)
+}
+
+#[hegel::test]
+fn u8_app_config_bounds_match_fira_ranges(tc: TestCase) {
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let min_frames = tc.draw(gs::integers::<u8>());
+    let priority = tc.draw(gs::integers::<u8>());
+    let rotation_rate = tc.draw(gs::integers::<u8>());
+    let termination_attempts = tc.draw(gs::integers::<u8>());
+    let psdu_rate = tc.draw(gs::integers::<u8>());
+
+    let (mut harness, handle) = setup_idle_controller(session_id, ScheduleMode::TimeScheduled);
+    let checks = [
+        (
+            AppConfigTlvType::MinFramesPerRr,
+            min_frames,
+            (1..=15).contains(&min_frames),
+        ),
+        (
+            AppConfigTlvType::SessionPriority,
+            priority,
+            (1..=100).contains(&priority),
+        ),
+        (
+            AppConfigTlvType::KeyRotationRate,
+            rotation_rate,
+            rotation_rate <= 15,
+        ),
+        (
+            AppConfigTlvType::InBandTerminationAttemptCount,
+            termination_attempts,
+            termination_attempts <= 0x0A,
+        ),
+        (
+            AppConfigTlvType::PsduDataRate,
+            psdu_rate,
+            psdu_rate <= PsduDataRate::DataRate850k as u8,
+        ),
+    ];
+
+    for (cfg_id, value, expect_ok) in checks {
+        harness.send_control(
+            handle,
+            SessionSetAppConfigCmd {
+                session_token: session_id,
+                tlvs: vec![AppConfigTlv {
+                    cfg_id,
+                    v: vec![value],
+                }],
+            },
+        );
+        let rsp = harness.pop::<SessionSetAppConfigRsp>(handle);
+        if expect_ok {
+            assert_eq!(rsp.status, uci::Status::Ok, "{cfg_id:?}={value}");
+            assert!(rsp.cfg_status.is_empty());
+        } else {
+            assert_eq!(rsp.status, uci::Status::InvalidParam, "{cfg_id:?}={value}");
+            assert_eq!(
+                rsp.cfg_status.first().map(|s| (s.cfg_id, s.status)),
+                Some((cfg_id, uci::Status::InvalidParam))
+            );
+        }
+    }
+}
+
+#[hegel::test]
+fn session_key_length_accepts_only_16_or_32_bytes(tc: TestCase) {
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let key = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(40));
+    let expect_ok = key.len() == 16 || key.len() == 32;
+
+    let (mut harness, handle) = setup_idle_controller(session_id, ScheduleMode::TimeScheduled);
+    harness.send_control(
+        handle,
+        SessionSetAppConfigCmd {
+            session_token: session_id,
+            tlvs: vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::SessionKey,
+                v: key.clone(),
+            }],
+        },
+    );
+    let rsp = harness.pop::<SessionSetAppConfigRsp>(handle);
+    if expect_ok {
+        assert_eq!(rsp.status, uci::Status::Ok);
+        assert!(rsp.cfg_status.is_empty());
+    } else {
+        assert_eq!(rsp.status, uci::Status::InvalidParam);
+        assert_eq!(
+            rsp.cfg_status.first().map(|s| (s.cfg_id, s.status)),
+            Some((AppConfigTlvType::SessionKey, uci::Status::InvalidParam))
+        );
+    }
+}
+
+#[hegel::test]
+fn proximity_bounds_enforce_near_le_far_across_single_command(tc: TestCase) {
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let near = tc.draw(gs::integers::<u16>());
+    let far = tc.draw(gs::integers::<u16>());
+
+    let (mut harness, handle) = setup_idle_controller(session_id, ScheduleMode::TimeScheduled);
+    harness.send_control(
+        handle,
+        SessionSetAppConfigCmd {
+            session_token: session_id,
+            tlvs: vec![
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::NearProximityConfig,
+                    v: near.to_le_bytes().to_vec(),
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::FarProximityConfig,
+                    v: far.to_le_bytes().to_vec(),
+                },
+            ],
+        },
+    );
+    let rsp = harness.pop::<SessionSetAppConfigRsp>(handle);
+    if near <= far {
+        assert_eq!(rsp.status, uci::Status::Ok);
+        assert!(rsp.cfg_status.is_empty());
+    } else {
+        assert_eq!(rsp.status, uci::Status::InvalidParam);
+        assert_eq!(rsp.cfg_status.len(), 2);
+        for cfg_id in [
+            AppConfigTlvType::NearProximityConfig,
+            AppConfigTlvType::FarProximityConfig,
+        ] {
+            assert!(
+                rsp.cfg_status
+                    .iter()
+                    .any(|s| s.cfg_id == cfg_id && s.status == uci::Status::InvalidParam),
+                "expected {cfg_id:?} in cfg_status: {:?}",
+                rsp.cfg_status
+            );
+        }
+        // Rejected update must leave previous valid defaults intact.
+        harness.send_control(
+            handle,
+            SessionGetAppConfigCmd {
+                session_token: session_id,
+                app_cfg: vec![
+                    AppConfigTlvType::NearProximityConfig,
+                    AppConfigTlvType::FarProximityConfig,
+                ],
+            },
+        );
+        let get_rsp = harness.pop::<SessionGetAppConfigRsp>(handle);
+        assert_eq!(get_rsp.status, uci::Status::Ok);
+        assert_eq!(
+            get_rsp.tlvs.first().map(|t| t.v.as_slice()),
+            Some(0u16.to_le_bytes().as_slice())
+        );
+        assert_eq!(
+            get_rsp.tlvs.get(1).map(|t| t.v.as_slice()),
+            Some(20000u16.to_le_bytes().as_slice())
+        );
+    }
+}
+
+#[hegel::test]
+fn aoa_bound_config_enforces_q9_7_range_and_order(tc: TestCase) {
+    const AZ_MAX: i16 = 180 * 128;
+    const EL_MAX: i16 = 90 * 128;
+
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let min_az = tc.draw(gs::integers::<i16>());
+    let max_az = tc.draw(gs::integers::<i16>());
+    let min_el = tc.draw(gs::integers::<i16>());
+    let max_el = tc.draw(gs::integers::<i16>());
+
+    let expect_ok = (-AZ_MAX..=AZ_MAX).contains(&min_az)
+        && (-AZ_MAX..=AZ_MAX).contains(&max_az)
+        && min_az <= max_az
+        && (-EL_MAX..=EL_MAX).contains(&min_el)
+        && (-EL_MAX..=EL_MAX).contains(&max_el)
+        && min_el <= max_el;
+
+    let payload: Vec<u8> = [min_az, max_az, min_el, max_el]
+        .into_iter()
+        .flat_map(i16::to_le_bytes)
+        .collect();
+
+    let (mut harness, handle) = setup_idle_controller(session_id, ScheduleMode::TimeScheduled);
+    harness.send_control(
+        handle,
+        SessionSetAppConfigCmd {
+            session_token: session_id,
+            tlvs: vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::AoaBoundConfig,
+                v: payload,
+            }],
+        },
+    );
+    let rsp = harness.pop::<SessionSetAppConfigRsp>(handle);
+    if expect_ok {
+        assert_eq!(rsp.status, uci::Status::Ok);
+        assert!(rsp.cfg_status.is_empty());
+    } else {
+        assert_eq!(rsp.status, uci::Status::InvalidParam);
+        assert_eq!(
+            rsp.cfg_status.first().map(|s| (s.cfg_id, s.status)),
+            Some((AppConfigTlvType::AoaBoundConfig, uci::Status::InvalidParam))
+        );
+    }
+}
+
+#[hegel::test]
+fn far_only_update_below_stored_near_reports_far_invalid(tc: TestCase) {
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let near = tc.draw(gs::integers::<u16>().min_value(1).max_value(10_000));
+    let bad_far = tc.draw(gs::integers::<u16>().max_value(near - 1));
+
+    let (mut harness, handle) = setup_idle_controller(session_id, ScheduleMode::TimeScheduled);
+    harness.send_control(
+        handle,
+        SessionSetAppConfigCmd {
+            session_token: session_id,
+            tlvs: vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::NearProximityConfig,
+                v: near.to_le_bytes().to_vec(),
+            }],
+        },
+    );
+    assert_eq!(
+        harness.pop::<SessionSetAppConfigRsp>(handle).status,
+        uci::Status::Ok
+    );
+
+    harness.send_control(
+        handle,
+        SessionSetAppConfigCmd {
+            session_token: session_id,
+            tlvs: vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::FarProximityConfig,
+                v: bad_far.to_le_bytes().to_vec(),
+            }],
+        },
+    );
+    let rsp = harness.pop::<SessionSetAppConfigRsp>(handle);
+    assert_eq!(rsp.status, uci::Status::InvalidParam);
+    assert_eq!(
+        rsp.cfg_status.first().map(|s| (s.cfg_id, s.status)),
+        Some((
+            AppConfigTlvType::FarProximityConfig,
+            uci::Status::InvalidParam
+        ))
+    );
+}
+
+#[hegel::test]
+fn contention_controller_start_checks_cap_size_against_slots_per_rr(tc: TestCase) {
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let slots_per_rr = tc.draw(gs::integers::<u8>().min_value(1).max_value(30));
+    let cap_max = tc.draw(gs::integers::<u8>().min_value(0).max_value(40));
+    let cap_first = tc.draw(gs::booleans());
+
+    let slots_tlv = AppConfigTlv {
+        cfg_id: AppConfigTlvType::SlotsPerRr,
+        v: vec![slots_per_rr],
+    };
+    let cap_tlv = AppConfigTlv {
+        cfg_id: AppConfigTlvType::CapSizeRange,
+        v: vec![cap_max, 1],
+    };
+    let tlvs = if cap_first {
+        vec![cap_tlv, slots_tlv]
+    } else {
+        vec![slots_tlv, cap_tlv]
+    };
+
+    let (mut harness, handle) = setup_idle_controller(session_id, ScheduleMode::ContentionBased);
+    harness.send_control(
+        handle,
+        SessionSetAppConfigCmd {
+            session_token: session_id,
+            tlvs,
+        },
+    );
+    assert_eq!(
+        harness.pop::<SessionSetAppConfigRsp>(handle).status,
+        uci::Status::Ok
+    );
+
+    harness.send_control(handle, SessionStartCmd { session_id });
+    assert_eq!(
+        harness.pop::<SessionStartRsp>(handle).status,
+        uci::Status::Ok
+    );
+    let ntf = harness.pop::<SessionStatusNtf>(handle);
+    if cap_max <= slots_per_rr {
+        assert_eq!(ntf.session_state, SessionState::SessionStateActive);
+    } else {
+        assert_eq!(ntf.session_state, SessionState::SessionStateIdle);
+        assert_eq!(ntf.reason_code, ReasonCode::ErrorInsufficientSlotsPerRr);
+    }
+}
+
+#[hegel::test]
+fn active_reconfigure_rejects_zero_ranging_duration(tc: TestCase) {
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let (mut harness, handle) = setup_idle_controller(session_id, ScheduleMode::TimeScheduled);
+    harness.start_session(handle, session_id);
+
+    harness.send_control(
+        handle,
+        SessionSetAppConfigCmd {
+            session_token: session_id,
+            tlvs: vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::RangingDuration,
+                v: 0u32.to_le_bytes().to_vec(),
+            }],
+        },
+    );
+    let rsp = harness.pop::<SessionSetAppConfigRsp>(handle);
+    assert_eq!(rsp.status, uci::Status::InvalidParam);
+    assert_eq!(
+        rsp.cfg_status.first().map(|s| (s.cfg_id, s.status)),
+        Some((AppConfigTlvType::RangingDuration, uci::Status::InvalidParam))
+    );
+
+    let report = harness.tick_until::<ShortMacTwoWaySessionInfoNtf>(handle);
+    assert_eq!(report.current_ranging_interval, 200);
+    harness.stop_and_deinit_session(handle, session_id);
+}

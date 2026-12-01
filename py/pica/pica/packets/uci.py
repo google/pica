@@ -1,5 +1,5 @@
 # File generated from <stdin>, with the command:
-#  ./pdl-compiler/scripts/generate_python_backend.py
+#  ./pdl-compiler/scripts/generate_python_backend.py --exclude-declaration Unimplemented
 # /!\ Do not edit by hand.
 from dataclasses import dataclass, field, fields
 from typing import Optional, List, Tuple, Union
@@ -617,6 +617,7 @@ class PsduDataRate(enum.IntEnum):
     DATA_RATE_7M80 = 0x1
     DATA_RATE_27M2 = 0x2
     DATA_RATE_31M2 = 0x3
+    DATA_RATE_850K = 0x4
 
     @staticmethod
     def from_int(v: int) -> Union[int, "PsduDataRate"]:
@@ -723,11 +724,11 @@ class HoppingMode(enum.IntEnum):
 
 
 class CccHoppingMode(enum.IntEnum):
-    DISABLE = 0x00
-    ADAPTIVE_DEFAULT = 0x02
-    CONTINUOUS_DEFAULT = 0x03
-    ADAPTIVE_AES = 0x04
-    CONTINUOUS_AES = 0x05
+    DISABLE = 0x0
+    ADAPTIVE_DEFAULT = 0x2
+    CONTINUOUS_DEFAULT = 0x3
+    ADAPTIVE_AES = 0x4
+    CONTINUOUS_AES = 0x5
     EXTENSION_CONTINUOUS_AES = 0xA0
     EXTENSION_CONTINUOUS_DEFAULT = 0xA1
     EXTENSION_ADAPTIVE_AES = 0xA2
@@ -899,20 +900,7 @@ class CapTlvType(enum.IntEnum):
     SUPPORTED_DT_ANCHOR_MAX_ACTIVE_RR = 0x17
     SUPPORTED_DT_TAG_MAX_ACTIVE_RR = 0x18
     SUPPORTED_DT_TAG_BLOCK_SKIPPING = 0x19
-    CCC_SUPPORTED_CHAPS_PER_SLOT = 0xA0
-    CCC_SUPPORTED_SYNC_CODES = 0xA1
-    CCC_SUPPORTED_HOPPING_CONFIG_MODES_AND_SEQUENCES = 0xA2
-    CCC_SUPPORTED_CHANNELS = 0xA3
-    CCC_SUPPORTED_VERSIONS = 0xA4
-    CCC_SUPPORTED_UWB_CONFIGS = 0xA5
-    CCC_SUPPORTED_PULSE_SHAPE_COMBOS = 0xA6
-    CCC_SUPPORTED_RAN_MULTIPLIER = 0xA7
-    CCC_SUPPORTED_MAX_RANGING_SESSION_NUMBER = 0xA8
-    ALIRO_SUPPORTED_MAC_MODES = 0xAC
-    ALIRO_SUPPORTED_PROTOCOL_VERSION = 0xAD
     SUPPORTED_POWER_STATS = 0xC0
-    SUPPORTED_AOA_RESULT_REQ_ANTENNA_INTERLEAVING = 0xE3
-    SUPPORTED_RSSI_REPORTING = 0xE6
 
     @staticmethod
     def from_int(v: int) -> Union[int, "CapTlvType"]:
@@ -3362,7 +3350,9 @@ class DtAnchorRangingRound(Packet):
 @dataclass
 class SessionUpdateDtAnchorRangingRoundsCmd(SessionConfigPacket):
     session_token: int = field(kw_only=True, default=0)
-    ranging_rounds: list = field(kw_only=True, default_factory=list)
+    ranging_rounds: List[DtAnchorRangingRound] = field(
+        kw_only=True, default_factory=list
+    )
 
     def __post_init__(self):
         self.mt = MessageType.COMMAND
@@ -3389,8 +3379,9 @@ class SessionUpdateDtAnchorRangingRoundsCmd(SessionConfigPacket):
             raise Exception("Invalid packet size")
         ranging_rounds = []
         for n in range(ranging_rounds_count):
-            ranging_round, _ = DtAnchorRangingRound.parse(span[n * 2 : (n + 1) * 2])
-            ranging_rounds.append(ranging_round)
+            ranging_rounds.append(
+                DtAnchorRangingRound.parse_all(span[n * 2 : (n + 1) * 2])
+            )
         fields["ranging_rounds"] = ranging_rounds
         span = span[ranging_rounds_count * 2 :]
         return SessionUpdateDtAnchorRangingRoundsCmd(**fields), span
@@ -3407,7 +3398,7 @@ class SessionUpdateDtAnchorRangingRoundsCmd(SessionConfigPacket):
         )
         if len(self.ranging_rounds) > 255:
             print(
-                f"Invalid length for field SessionUpdateDtAnchorRangingRoundsCmd::ranging_rounds: {len(self.ranging_rounds)} > 255; the array will be truncated"
+                f"Invalid length for field SessionUpdateDtAnchorRangingRoundsCmd::ranging_rounds:  {len(self.ranging_rounds)} > 255; the array will be truncated"
             )
             del self.ranging_rounds[255:]
         _span.append((len(self.ranging_rounds) << 0))
@@ -3417,7 +3408,7 @@ class SessionUpdateDtAnchorRangingRoundsCmd(SessionConfigPacket):
 
     @property
     def size(self) -> int:
-        return len(self.ranging_rounds) * 2 + 5
+        return sum([elt.size for elt in self.ranging_rounds]) + 5
 
 
 @dataclass
@@ -4242,7 +4233,7 @@ class SessionQueryMaxDataSizeInRangingRsp(SessionConfigPacket):
             raise Exception("Invalid packet size")
         value_ = int.from_bytes(span[0:4], byteorder="little")
         fields["session_token"] = value_
-        fields["status"] = Status(span[4])
+        fields["status"] = Status.from_int(span[4])
         value_ = int.from_bytes(span[5:7], byteorder="little")
         fields["max_data_size"] = value_
         span = span[7:]
@@ -5161,12 +5152,15 @@ class DlTdoaRangingMeasurement(Packet):
         value_ = int.from_bytes(span[12:14], byteorder="little")
         fields["initiator_responder_tof"] = value_
         span = span[14:]
+
         if wgs84_location_present == 1:
             wgs84_location, span = Wgs84Location.parse(span)
             fields["wgs84_location"] = wgs84_location
+
         if relative_location_present == 1:
             relative_location, span = RelativeLocation.parse(span)
             fields["relative_location"] = relative_location
+
         if len(span) < active_ranging_rounds_count:
             raise Exception("Invalid packet size")
         fields["active_ranging_rounds"] = list(span[:active_ranging_rounds_count])
@@ -5304,10 +5298,13 @@ class DlTdoaRangingMeasurement(Packet):
                 (self.initiator_responder_tof << 0), length=2, byteorder="little"
             )
         )
+
         if self.wgs84_location is not None:
             _span.extend(self.wgs84_location.serialize())
+
         if self.relative_location is not None:
             _span.extend(self.relative_location.serialize())
+
         _span.extend(self.active_ranging_rounds)
         return bytes(_span)
 

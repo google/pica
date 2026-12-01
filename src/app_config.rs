@@ -16,8 +16,11 @@ pub enum AppConfigError {
         expected: usize,
         actual: usize,
     },
-    #[error("invalid SubSessionKey length: expected 16 or 32, got {actual}")]
-    InvalidSubSessionKeyLength { actual: usize },
+    #[error("invalid {id:?} length: expected 16 or 32, got {actual}")]
+    InvalidKeyLength {
+        id: uci::AppConfigTlvType,
+        actual: usize,
+    },
     #[error("invalid CccHopModeKey length: expected 4 or 16, got {actual}")]
     InvalidCccHopModeKeyLength { actual: usize },
     #[error("invalid {id:?} enum value: {value:#x}")]
@@ -25,6 +28,8 @@ pub enum AppConfigError {
         id: uci::AppConfigTlvType,
         value: u8,
     },
+    #[error("{id:?} value out of allowed range")]
+    OutOfRange { id: uci::AppConfigTlvType },
     #[error("mac_address_mode {0:?} is not supported")]
     UnsupportedMacAddressMode(uci::MacAddressMode),
     #[error("unsupported app config parameter {0:?}")]
@@ -64,6 +69,8 @@ const DEFAULT_DATA_REPETITION_COUNT: u8 = 0;
 const DEFAULT_BLOCK_STRIDE_LENGTH: u8 = 0;
 const DEFAULT_AOA_RESULT_REQ: uci::AoaResultReq = uci::AoaResultReq::AoaEnabled;
 const DEFAULT_AOA_BOUND_CONFIG: [u8; 8] = [0x00, 0xa6, 0x00, 0x5a, 0x00, 0xd3, 0x00, 0x2d];
+const Q9_7_AZIMUTH_MAX: i16 = 180 * 128;
+const Q9_7_ELEVATION_MAX: i16 = 90 * 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AoaBounds {
@@ -236,11 +243,6 @@ impl AppConfig {
                     uci::AppConfigTlvType::PrfMode,
                     Bytes::from_static(&[uci::PrfMode::BprfMode as u8]),
                 ),
-                // Default for Octet[0] is SLOTS_PER_RR - 1
-                (
-                    uci::AppConfigTlvType::CapSizeRange,
-                    Bytes::from_static(&[DEFAULT_SLOTS_PER_RR - 1, 5]),
-                ),
                 (
                     uci::AppConfigTlvType::TxJitterWindowSize,
                     Bytes::from_static(&[0]),
@@ -367,20 +369,55 @@ impl AppConfig {
         )
     }
 
+    fn is_fira_session(&self) -> bool {
+        matches!(
+            self.session_type,
+            uci::SessionType::FiraRangingSession
+                | uci::SessionType::FiraRangingAndInBandDataSession
+                | uci::SessionType::FiraDataTransferSession
+                | uci::SessionType::FiraRangingOnlyPhase
+                | uci::SessionType::FiraInBandDataPhase
+                | uci::SessionType::FiraRangingWithDataPhase
+        )
+    }
+
+    fn default_cap_size_range(&self) -> Option<[u8; 2]> {
+        self.is_fira_session()
+            .then(|| [self.slots_per_rr().saturating_sub(1), 5])
+    }
+
     /// Retrieve the APP configuration value with the selected identifier
     /// Returns `Some` if the identifier is set, `None` otherwise.
-    pub fn get(&self, id: uci::AppConfigTlvType) -> Option<&Bytes> {
-        self.tlvs.get(&id)
+    pub fn get(&self, id: uci::AppConfigTlvType) -> Option<Bytes> {
+        if let Some(value) = self.tlvs.get(&id) {
+            return Some(value.clone());
+        }
+        if id == uci::AppConfigTlvType::CapSizeRange {
+            return self
+                .default_cap_size_range()
+                .map(|default| Bytes::copy_from_slice(&default));
+        }
+        None
     }
 
     pub fn to_tlvs(&self) -> Vec<uci::AppConfigTlv> {
-        self.tlvs
+        let mut tlvs: Vec<_> = self
+            .tlvs
             .iter()
             .map(|(&cfg_id, v)| uci::AppConfigTlv {
                 cfg_id,
                 v: v.to_vec(),
             })
-            .collect()
+            .collect();
+        if !self.tlvs.contains_key(&uci::AppConfigTlvType::CapSizeRange)
+            && let Some(default) = self.default_cap_size_range()
+        {
+            tlvs.push(uci::AppConfigTlv {
+                cfg_id: uci::AppConfigTlvType::CapSizeRange,
+                v: default.to_vec(),
+            });
+        }
+        tlvs
     }
 
     fn parse_tlv(&self, id: uci::AppConfigTlvType, value: &[u8]) -> Result<Bytes, AppConfigError> {
@@ -443,6 +480,19 @@ impl AppConfig {
             }
         }
 
+        fn try_parse_u8_range(
+            id: uci::AppConfigTlvType,
+            value: &[u8],
+            min: u8,
+            max: u8,
+        ) -> Result<Bytes, AppConfigError> {
+            let byte = try_parse_u8(id, value)?;
+            if !(min..=max).contains(&byte) {
+                return Err(AppConfigError::OutOfRange { id });
+            }
+            Ok(Bytes::copy_from_slice(value))
+        }
+
         fn try_parse_u16(id: uci::AppConfigTlvType, value: &[u8]) -> Result<Bytes, AppConfigError> {
             try_parse_array::<2>(id, value)
         }
@@ -486,14 +536,10 @@ impl AppConfig {
             | uci::AppConfigTlvType::DataRepetitionCount
             | uci::AppConfigTlvType::SlotsPerRr
             | uci::AppConfigTlvType::TxJitterWindowSize
-            | uci::AppConfigTlvType::KeyRotationRate
-            | uci::AppConfigTlvType::SessionPriority
             | uci::AppConfigTlvType::NumberOfStsSegments
             | uci::AppConfigTlvType::BlockStrideLength
             | uci::AppConfigTlvType::ResultReportConfig
-            | uci::AppConfigTlvType::InBandTerminationAttemptCount
             | uci::AppConfigTlvType::AliroMacMode
-            | uci::AppConfigTlvType::MinFramesPerRr
             | uci::AppConfigTlvType::InterFrameInterval
             | uci::AppConfigTlvType::SecureRangingNefaLevel
             | uci::AppConfigTlvType::SecureRangingCswLength
@@ -501,6 +547,12 @@ impl AppConfig {
             | uci::AppConfigTlvType::CccPulseshapeCombo
             | uci::AppConfigTlvType::DlTdoaBlockSkipping
             | uci::AppConfigTlvType::DlTdoaHopCount => try_parse_array::<1>(id, value),
+            uci::AppConfigTlvType::KeyRotationRate => try_parse_u8_range(id, value, 0, 15),
+            uci::AppConfigTlvType::SessionPriority => try_parse_u8_range(id, value, 1, 100),
+            uci::AppConfigTlvType::InBandTerminationAttemptCount => {
+                try_parse_u8_range(id, value, 0, 0x0A)
+            }
+            uci::AppConfigTlvType::MinFramesPerRr => try_parse_u8_range(id, value, 1, 15),
             uci::AppConfigTlvType::DlTdoaTxActiveRangingRounds
             | uci::AppConfigTlvType::DlTdoaTimeReferenceAnchor
             | uci::AppConfigTlvType::DlTdoaResponderTof => try_parse_bool(id, value),
@@ -556,7 +608,28 @@ impl AppConfig {
             uci::AppConfigTlvType::RangingTimeStruct => {
                 try_parse_enum::<uci::RangingTimeStruct>(id, value)
             }
-            uci::AppConfigTlvType::AoaBoundConfig => try_parse_array::<8>(id, value),
+            uci::AppConfigTlvType::AoaBoundConfig => {
+                let [a0, a1, a2, a3, e0, e1, e2, e3] =
+                    <[u8; 8]>::try_from(value).map_err(|_| AppConfigError::InvalidLength {
+                        id,
+                        expected: 8,
+                        actual: value.len(),
+                    })?;
+                let min_az = i16::from_le_bytes([a0, a1]);
+                let max_az = i16::from_le_bytes([a2, a3]);
+                let min_el = i16::from_le_bytes([e0, e1]);
+                let max_el = i16::from_le_bytes([e2, e3]);
+                if !(-Q9_7_AZIMUTH_MAX..=Q9_7_AZIMUTH_MAX).contains(&min_az)
+                    || !(-Q9_7_AZIMUTH_MAX..=Q9_7_AZIMUTH_MAX).contains(&max_az)
+                    || min_az > max_az
+                    || !(-Q9_7_ELEVATION_MAX..=Q9_7_ELEVATION_MAX).contains(&min_el)
+                    || !(-Q9_7_ELEVATION_MAX..=Q9_7_ELEVATION_MAX).contains(&max_el)
+                    || min_el > max_el
+                {
+                    return Err(AppConfigError::OutOfRange { id });
+                }
+                Ok(Bytes::copy_from_slice(value))
+            }
             uci::AppConfigTlvType::ResponderSlotIndex => match try_parse_u8(id, value)? {
                 0 => Err(AppConfigError::InvalidEnumValue { id, value: 0 }),
                 _ => Ok(Bytes::copy_from_slice(value)),
@@ -594,10 +667,10 @@ impl AppConfig {
             uci::AppConfigTlvType::SuspendRangingRounds => {
                 try_parse_enum::<uci::SuspendRangingRounds>(id, value)
             }
-            uci::AppConfigTlvType::SessionKey => Ok(Bytes::copy_from_slice(value)),
-            uci::AppConfigTlvType::SubSessionKey => {
+            uci::AppConfigTlvType::SessionKey | uci::AppConfigTlvType::SubSessionKey => {
                 if value.len() != 16 && value.len() != 32 {
-                    return Err(AppConfigError::InvalidSubSessionKeyLength {
+                    return Err(AppConfigError::InvalidKeyLength {
+                        id,
                         actual: value.len(),
                     });
                 }
@@ -837,6 +910,10 @@ impl AppConfig {
             .unwrap_or(DEFAULT_FAR_PROXIMITY_CONFIG)
     }
 
+    pub fn has_valid_proximity_bounds(&self) -> bool {
+        self.near_proximity_config() <= self.far_proximity_config()
+    }
+
     pub fn max_number_of_measurements(&self) -> u16 {
         self.get_u16(uci::AppConfigTlvType::MaxNumberOfMeasurements)
             .unwrap_or(DEFAULT_MAX_NUMBER_OF_MEASUREMENTS)
@@ -1029,6 +1106,17 @@ impl AppConfig {
         }
 
         if self.slots_per_rr() == 0 {
+            return Some(uci::ReasonCode::ErrorInsufficientSlotsPerRr);
+        }
+
+        if self.schedule_mode() == Some(uci::ScheduleMode::ContentionBased)
+            && self.device_type() == Some(uci::DeviceType::Controller)
+            && let Some(cap_max) = self
+                .tlvs
+                .get(&uci::AppConfigTlvType::CapSizeRange)
+                .and_then(|v| v.first().copied())
+            && cap_max > self.slots_per_rr()
+        {
             return Some(uci::ReasonCode::ErrorInsufficientSlotsPerRr);
         }
 
@@ -1394,7 +1482,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             ccc.get(uci::AppConfigTlvType::CccUwbTime0),
-            Some(&Bytes::from_static(&EXPECTED_8B))
+            Some(Bytes::from_static(&EXPECTED_8B))
         );
 
         let mut fira = fira_config();
@@ -1448,6 +1536,237 @@ mod tests {
             .unwrap();
         assert_eq!(
             fira_resp.invalid_start_reason(),
+            Some(uci::ReasonCode::ErrorInsufficientSlotsPerRr)
+        );
+    }
+
+    #[test]
+    fn psdu_data_rate_accepts_850k_and_rejects_rfu() {
+        let mut cfg = fira_config();
+        assert_eq!(
+            cfg.set(
+                uci::AppConfigTlvType::PsduDataRate,
+                &[uci::PsduDataRate::DataRate850k as u8],
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            cfg.set(uci::AppConfigTlvType::PsduDataRate, &[0x05]),
+            Err(AppConfigError::InvalidEnumValue {
+                id: uci::AppConfigTlvType::PsduDataRate,
+                value: 0x05,
+            })
+        );
+    }
+
+    #[test]
+    fn session_key_requires_16_or_32_bytes() {
+        let mut cfg = fira_config();
+        assert_eq!(
+            cfg.set(uci::AppConfigTlvType::SessionKey, &[0xAA; 16]),
+            Ok(())
+        );
+        assert_eq!(
+            cfg.set(uci::AppConfigTlvType::SessionKey, &[0xBB; 32]),
+            Ok(())
+        );
+        for bad_len in [0usize, 15, 17, 31, 33] {
+            assert_eq!(
+                cfg.set(uci::AppConfigTlvType::SessionKey, &vec![0xCC; bad_len]),
+                Err(AppConfigError::InvalidKeyLength {
+                    id: uci::AppConfigTlvType::SessionKey,
+                    actual: bad_len,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_u8_app_config_bounds_enforced() {
+        let mut cfg = fira_config();
+        for (id, valid, invalid) in [
+            (
+                uci::AppConfigTlvType::MinFramesPerRr,
+                &[1u8, 15][..],
+                &[0u8, 16, 255][..],
+            ),
+            (
+                uci::AppConfigTlvType::SessionPriority,
+                &[1u8, 50, 100][..],
+                &[0u8, 101, 255][..],
+            ),
+            (
+                uci::AppConfigTlvType::KeyRotationRate,
+                &[0u8, 15][..],
+                &[16u8, 255][..],
+            ),
+            (
+                uci::AppConfigTlvType::InBandTerminationAttemptCount,
+                &[0u8, 10][..],
+                &[11u8, 255][..],
+            ),
+        ] {
+            for &v in valid {
+                assert_eq!(cfg.set(id, &[v]), Ok(()), "expected {id:?}={v} to pass");
+            }
+            for &v in invalid {
+                assert_eq!(
+                    cfg.set(id, &[v]),
+                    Err(AppConfigError::OutOfRange { id }),
+                    "expected {id:?}={v} to fail"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aoa_bound_config_validates_q9_7_range_and_order() {
+        let encode = |bounds: [i16; 4]| -> Vec<u8> {
+            bounds.into_iter().flat_map(i16::to_le_bytes).collect()
+        };
+        let mut cfg = fira_config();
+        assert_eq!(
+            cfg.set(
+                uci::AppConfigTlvType::AoaBoundConfig,
+                &encode([
+                    -Q9_7_AZIMUTH_MAX,
+                    Q9_7_AZIMUTH_MAX,
+                    -Q9_7_ELEVATION_MAX,
+                    Q9_7_ELEVATION_MAX
+                ]),
+            ),
+            Ok(())
+        );
+        for invalid in [
+            [128, 0, -128, 128],
+            [-128, 128, 128, 0],
+            [-Q9_7_AZIMUTH_MAX - 1, 0, 0, 0],
+            [0, Q9_7_AZIMUTH_MAX + 1, 0, 0],
+            [0, 0, -Q9_7_ELEVATION_MAX - 1, 0],
+            [0, 0, 0, Q9_7_ELEVATION_MAX + 1],
+        ] {
+            assert_eq!(
+                cfg.set(uci::AppConfigTlvType::AoaBoundConfig, &encode(invalid)),
+                Err(AppConfigError::OutOfRange {
+                    id: uci::AppConfigTlvType::AoaBoundConfig,
+                }),
+                "expected {invalid:?} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn cap_size_range_accepts_max_equal_to_slots_per_rr() {
+        let mut cfg = fira_config();
+        cfg.set(
+            uci::AppConfigTlvType::ScheduleMode,
+            &[uci::ScheduleMode::ContentionBased as u8],
+        )
+        .unwrap();
+        cfg.set(
+            uci::AppConfigTlvType::DeviceType,
+            &[uci::DeviceType::Controller as u8],
+        )
+        .unwrap();
+        cfg.set(uci::AppConfigTlvType::SlotsPerRr, &[25]).unwrap();
+        cfg.set(uci::AppConfigTlvType::CapSizeRange, &[25, 5])
+            .unwrap();
+        assert_eq!(cfg.invalid_start_reason(), None);
+    }
+
+    #[test]
+    fn cap_size_range_exceeding_slots_per_rr_rejects_contention_controller() {
+        let mut cfg = fira_config();
+        cfg.set(
+            uci::AppConfigTlvType::ScheduleMode,
+            &[uci::ScheduleMode::ContentionBased as u8],
+        )
+        .unwrap();
+        cfg.set(
+            uci::AppConfigTlvType::DeviceType,
+            &[uci::DeviceType::Controller as u8],
+        )
+        .unwrap();
+        cfg.set(uci::AppConfigTlvType::SlotsPerRr, &[25]).unwrap();
+        cfg.set(uci::AppConfigTlvType::CapSizeRange, &[26, 5])
+            .unwrap();
+        assert_eq!(
+            cfg.invalid_start_reason(),
+            Some(uci::ReasonCode::ErrorInsufficientSlotsPerRr)
+        );
+    }
+
+    #[test]
+    fn cap_size_range_ignored_for_time_scheduled_session() {
+        let mut cfg = fira_config();
+        cfg.set(
+            uci::AppConfigTlvType::ScheduleMode,
+            &[uci::ScheduleMode::TimeScheduled as u8],
+        )
+        .unwrap();
+        cfg.set(
+            uci::AppConfigTlvType::DeviceType,
+            &[uci::DeviceType::Controller as u8],
+        )
+        .unwrap();
+        cfg.set(uci::AppConfigTlvType::SlotsPerRr, &[25]).unwrap();
+        cfg.set(uci::AppConfigTlvType::CapSizeRange, &[26, 5])
+            .unwrap();
+        assert_eq!(cfg.invalid_start_reason(), None);
+    }
+
+    #[test]
+    fn cap_size_range_ignored_for_controlee() {
+        let mut cfg = fira_config();
+        cfg.set(
+            uci::AppConfigTlvType::ScheduleMode,
+            &[uci::ScheduleMode::ContentionBased as u8],
+        )
+        .unwrap();
+        cfg.set(
+            uci::AppConfigTlvType::DeviceType,
+            &[uci::DeviceType::Controlee as u8],
+        )
+        .unwrap();
+        cfg.set(uci::AppConfigTlvType::SlotsPerRr, &[25]).unwrap();
+        cfg.set(uci::AppConfigTlvType::CapSizeRange, &[26, 5])
+            .unwrap();
+        assert_eq!(cfg.invalid_start_reason(), None);
+    }
+
+    #[test]
+    fn default_cap_size_range_tracks_slots_per_rr_when_unset() {
+        let mut cfg = fira_config();
+        cfg.set(uci::AppConfigTlvType::SlotsPerRr, &[10]).unwrap();
+        assert_eq!(cfg.invalid_start_reason(), None);
+        assert_eq!(
+            cfg.get(uci::AppConfigTlvType::CapSizeRange),
+            Some(Bytes::from_static(&[9, 5]))
+        );
+    }
+
+    #[test]
+    fn explicit_cap_size_range_survives_later_slots_per_rr_update() {
+        let mut cfg = fira_config();
+        cfg.set(
+            uci::AppConfigTlvType::ScheduleMode,
+            &[uci::ScheduleMode::ContentionBased as u8],
+        )
+        .unwrap();
+        cfg.set(
+            uci::AppConfigTlvType::DeviceType,
+            &[uci::DeviceType::Controller as u8],
+        )
+        .unwrap();
+        cfg.set(uci::AppConfigTlvType::CapSizeRange, &[20, 5])
+            .unwrap();
+        cfg.set(uci::AppConfigTlvType::SlotsPerRr, &[10]).unwrap();
+        assert_eq!(
+            cfg.get(uci::AppConfigTlvType::CapSizeRange),
+            Some(Bytes::from_static(&[20, 5]))
+        );
+        assert_eq!(
+            cfg.invalid_start_reason(),
             Some(uci::ReasonCode::ErrorInsufficientSlotsPerRr)
         );
     }
