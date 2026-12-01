@@ -169,7 +169,21 @@ fn fragmented_multicast_command_adds_eight_controlees() {
     );
     let rsp = harness.pop::<SessionUpdateControllerMulticastListRsp>(controller);
     assert_eq!(rsp.status, uci::Status::Ok);
-    assert_eq!(rsp.controlee_status.len(), usize::from(MAX_CONTROLEE_COUNT));
+    assert!(rsp.controlee_status.is_empty());
+
+    harness.send_control(
+        controller,
+        SessionGetAppConfigCmd {
+            session_token: MULTICAST_SESSION_ID,
+            app_cfg: vec![AppConfigTlvType::NumberOfControlees],
+        },
+    );
+    let cfg_rsp = harness.pop::<SessionGetAppConfigRsp>(controller);
+    assert_eq!(cfg_rsp.status, uci::Status::Ok);
+    assert_eq!(
+        cfg_rsp.tlvs.first().map(|t| t.v.as_slice()),
+        Some(&[MAX_CONTROLEE_COUNT][..])
+    );
 }
 
 #[test]

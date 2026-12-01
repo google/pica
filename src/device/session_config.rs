@@ -473,14 +473,25 @@ impl Device {
             UpdateMulticastListAction::AddControlee
             | UpdateMulticastListAction::AddControleeWithShortSubSessionKey
             | UpdateMulticastListAction::AddControleeWithExtendedSubSessionKey => {
+                let subsession_key_not_applicable = matches!(
+                    action,
+                    UpdateMulticastListAction::AddControleeWithShortSubSessionKey
+                        | UpdateMulticastListAction::AddControleeWithExtendedSubSessionKey
+                ) && session.app_config.sts_config()
+                    != uci::StsConfig::ProvisionedForResponderSubSessionKey;
+                if !subsession_key_not_applicable
+                    && !new_controlees.is_empty()
+                    && dst_addresses.len() >= MAX_NUMBER_OF_CONTROLEES
+                {
+                    return SessionUpdateControllerMulticastListRsp {
+                        status: uci::Status::ErrorMulticastListFull,
+                        controlee_status: vec![],
+                    }
+                    .into();
+                }
                 for controlee in new_controlees {
                     let mut update_status = MulticastUpdateStatus::OkMulticastListUpdate;
-                    if (action == UpdateMulticastListAction::AddControleeWithShortSubSessionKey
-                        || action
-                            == UpdateMulticastListAction::AddControleeWithExtendedSubSessionKey)
-                        && session.app_config.sts_config()
-                            != uci::StsConfig::ProvisionedForResponderSubSessionKey
-                    {
+                    if subsession_key_not_applicable {
                         // If Action is 0x02 or 0x03 for STS_CONFIG values other than
                         // 0x04, the UWBS shall return SESSION_UPDATE_CONTROLLER_MULTICAST_LIST_NTF
                         // with Status set to STATUS_ERROR_SUB_SESSION_KEY_NOT_APPLICABLE for each
@@ -495,7 +506,7 @@ impl Device {
                         let address = MacAddress::Short(controlee.short_address);
                         if !dst_addresses.contains(&address) {
                             if dst_addresses.len() == MAX_NUMBER_OF_CONTROLEES {
-                                status = uci::Status::ErrorMulticastListFull;
+                                status = uci::Status::Failed;
                                 update_status = MulticastUpdateStatus::ErrorMulticastListFull;
                             } else {
                                 dst_addresses.push(address);
@@ -590,10 +601,16 @@ impl Device {
             );
         }
 
+        let controlee_status = if status == uci::Status::Ok {
+            vec![]
+        } else {
+            controlee_status_rsp
+        };
+
         CommandOutput::with_effects(
             SessionUpdateControllerMulticastListRsp {
                 status,
-                controlee_status: controlee_status_rsp,
+                controlee_status,
             },
             effects,
         )

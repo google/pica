@@ -1088,6 +1088,7 @@ mod tests {
 
         let rsp = SessionUpdateControllerMulticastListRsp::decode_full(&packets[0]).unwrap();
         assert_eq!(rsp.status, uci::Status::Ok);
+        assert!(rsp.controlee_status.is_empty());
         let mut notifications = packets.split_off(1);
         let s_ntf: SessionStatusNtf = take_packet(&mut notifications);
         assert_eq!(s_ntf.session_state, SessionState::SessionStateIdle);
@@ -1123,6 +1124,181 @@ mod tests {
         let rsp = SessionUpdateControllerMulticastListRsp::decode_full(&packets[0]).unwrap();
         assert_eq!(rsp.status, uci::Status::Failed);
         let ntf = SessionUpdateControllerMulticastListNtf::decode_full(&packets[1]).unwrap();
+        assert_eq!(
+            ntf.controlee_status,
+            vec![ControleeStatus {
+                mac_address: EXTRA_CONTROLEE_MAC,
+                status: MulticastUpdateStatus::ErrorSubSessionKeyNotApplicable,
+            }]
+        );
+    }
+
+    #[test]
+    fn multicast_add_when_already_full_returns_list_full() {
+        let mut device = reset_device();
+        init_and_configure(&mut device, SESSION_ID, MultiNodeMode::OneToMany);
+
+        let fill_controlees: Vec<uci::Controlee> = (1u8..=7)
+            .map(|i| uci::Controlee {
+                short_address: [0xA0, i],
+                subsession_id: u32::from(i),
+            })
+            .collect();
+        let fill_pkts = send_cmd(
+            &mut device,
+            SessionUpdateControllerMulticastListCmd {
+                session_token: SESSION_ID,
+                action: UpdateMulticastListAction::AddControlee,
+                payload: SessionUpdateControllerMulticastListCmdPayload {
+                    controlees: fill_controlees,
+                }
+                .encode_to_vec()
+                .unwrap(),
+            },
+        );
+        let fill_rsp = SessionUpdateControllerMulticastListRsp::decode_full(&fill_pkts[0]).unwrap();
+        assert_eq!(fill_rsp.status, uci::Status::Ok);
+        assert!(fill_rsp.controlee_status.is_empty());
+
+        let extra_pkts = send_cmd(
+            &mut device,
+            SessionUpdateControllerMulticastListCmd {
+                session_token: SESSION_ID,
+                action: UpdateMulticastListAction::AddControlee,
+                payload: SessionUpdateControllerMulticastListCmdPayload {
+                    controlees: vec![uci::Controlee {
+                        short_address: [0xA0, 8],
+                        subsession_id: 8,
+                    }],
+                }
+                .encode_to_vec()
+                .unwrap(),
+            },
+        );
+        let extra_rsp =
+            SessionUpdateControllerMulticastListRsp::decode_full(&extra_pkts[0]).unwrap();
+        assert_eq!(extra_rsp.status, uci::Status::ErrorMulticastListFull);
+        assert!(extra_rsp.controlee_status.is_empty());
+    }
+
+    #[test]
+    fn multicast_partial_add_overflow_returns_failed_with_status_list() {
+        let mut device = reset_device();
+        init_and_configure(&mut device, SESSION_ID, MultiNodeMode::OneToMany);
+
+        // Initial list has 1 controlee; add 6 more to reach 7, then add 2 to overflow on the 2nd.
+        let six_more: Vec<uci::Controlee> = (1u8..=6)
+            .map(|i| uci::Controlee {
+                short_address: [0xB0, i],
+                subsession_id: u32::from(i),
+            })
+            .collect();
+        let setup_pkts = send_cmd(
+            &mut device,
+            SessionUpdateControllerMulticastListCmd {
+                session_token: SESSION_ID,
+                action: UpdateMulticastListAction::AddControlee,
+                payload: SessionUpdateControllerMulticastListCmdPayload {
+                    controlees: six_more,
+                }
+                .encode_to_vec()
+                .unwrap(),
+            },
+        );
+        assert_eq!(
+            SessionUpdateControllerMulticastListRsp::decode_full(&setup_pkts[0])
+                .unwrap()
+                .status,
+            uci::Status::Ok
+        );
+
+        let pkts = send_cmd(
+            &mut device,
+            SessionUpdateControllerMulticastListCmd {
+                session_token: SESSION_ID,
+                action: UpdateMulticastListAction::AddControlee,
+                payload: SessionUpdateControllerMulticastListCmdPayload {
+                    controlees: vec![
+                        uci::Controlee {
+                            short_address: [0xB0, 7],
+                            subsession_id: 7,
+                        },
+                        uci::Controlee {
+                            short_address: [0xB0, 8],
+                            subsession_id: 8,
+                        },
+                    ],
+                }
+                .encode_to_vec()
+                .unwrap(),
+            },
+        );
+        let rsp = SessionUpdateControllerMulticastListRsp::decode_full(&pkts[0]).unwrap();
+        assert_eq!(rsp.status, uci::Status::Failed);
+        assert_eq!(
+            rsp.controlee_status,
+            vec![
+                ControleeStatus {
+                    mac_address: [0xB0, 7],
+                    status: MulticastUpdateStatus::OkMulticastListUpdate,
+                },
+                ControleeStatus {
+                    mac_address: [0xB0, 8],
+                    status: MulticastUpdateStatus::ErrorMulticastListFull,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn multicast_subsession_key_check_precedes_full_list_check() {
+        let mut device = reset_device();
+        init_and_configure(&mut device, SESSION_ID, MultiNodeMode::OneToMany);
+
+        let fill_controlees: Vec<uci::Controlee> = (1u8..=7)
+            .map(|i| uci::Controlee {
+                short_address: [0xC0, i],
+                subsession_id: u32::from(i),
+            })
+            .collect();
+        let fill_pkts = send_cmd(
+            &mut device,
+            SessionUpdateControllerMulticastListCmd {
+                session_token: SESSION_ID,
+                action: UpdateMulticastListAction::AddControlee,
+                payload: SessionUpdateControllerMulticastListCmdPayload {
+                    controlees: fill_controlees,
+                }
+                .encode_to_vec()
+                .unwrap(),
+            },
+        );
+        assert_eq!(
+            SessionUpdateControllerMulticastListRsp::decode_full(&fill_pkts[0])
+                .unwrap()
+                .status,
+            uci::Status::Ok
+        );
+
+        let pkts = send_cmd(
+            &mut device,
+            SessionUpdateControllerMulticastListCmd {
+                session_token: SESSION_ID,
+                action: UpdateMulticastListAction::AddControleeWithShortSubSessionKey,
+                payload: SessionUpdateControllerMulticastListCmd_2_0_16_Byte_Payload {
+                    controlees: vec![Controlee_V2_0_16_Byte_Version {
+                        short_address: EXTRA_CONTROLEE_MAC,
+                        subsession_id: SHORT_KEY_SUBSESSION_ID,
+                        subsession_key: SUBSESSION_KEY_16,
+                    }],
+                }
+                .encode_to_vec()
+                .unwrap(),
+            },
+        );
+        let rsp = SessionUpdateControllerMulticastListRsp::decode_full(&pkts[0]).unwrap();
+        assert_eq!(rsp.status, uci::Status::Failed);
+        let ntf = SessionUpdateControllerMulticastListNtf::decode_full(&pkts[1]).unwrap();
         assert_eq!(
             ntf.controlee_status,
             vec![ControleeStatus {
