@@ -736,7 +736,7 @@ impl Pica {
             return;
         };
         if ntf_packet.is_some() {
-            session.sequence_number += 1;
+            session.sequence_number = session.sequence_number.wrapping_add(1);
         }
 
         session.ranging_count += 1;

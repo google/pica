@@ -173,7 +173,6 @@ impl Session {
 
     pub fn stop_ranging(&mut self) {
         self.next_ranging_at = None;
-        self.sequence_number = 0;
         self.ranging_count = 0;
         self.in_range_peers.clear();
         self.clear_data();
@@ -292,5 +291,16 @@ mod tests {
             session.next_ranging_at(),
             Some(t0 + Duration::from_millis(u64::from(BASE_DURATION_MS)))
         );
+    }
+
+    #[test]
+    fn stop_ranging_preserves_sequence_number_and_resets_ranging_count() {
+        let mut session = make_session(uci::DeviceRole::Initiator, uci::DeviceType::Controller, 0);
+        session.sequence_number = 5;
+        session.ranging_count = 3;
+        session.stop_ranging();
+
+        assert_eq!(session.sequence_number, 5);
+        assert_eq!(session.ranging_count, 0);
     }
 }
