@@ -16,8 +16,9 @@ use hegel::TestCase;
 use hegel::generators as gs;
 use pdl_runtime::Packet;
 use pica::packets::uci::{
-    self, DeviceRole, DeviceType, HEADER_SIZE, MacAddressMode, SessionInitCmd, SessionInitRsp,
-    SessionSetAppConfigCmd, SessionSetAppConfigRsp, SessionState, SessionStatusNtf, SessionType,
+    self, CoreGetDeviceInfoCmd, CoreGetDeviceInfoRsp, DeviceRole, DeviceType, HEADER_SIZE,
+    MacAddressMode, SessionInitCmd, SessionInitRsp, SessionSetAppConfigCmd, SessionSetAppConfigRsp,
+    SessionState, SessionStatusNtf, SessionType,
 };
 use pica::{Handle, MacAddress};
 
@@ -90,4 +91,32 @@ fn fragmented_control_command_matches_unfragmented(tc: TestCase) {
     assert_eq!(actual_rsp.status, expected_rsp.status);
     assert_eq!(actual_rsp.cfg_status, expected_rsp.cfg_status);
     assert_eq!(actual_ntf.session_state, expected_ntf.session_state);
+}
+
+#[hegel::test]
+fn non_command_message_types_are_ignored(tc: TestCase) {
+    let mt = tc.draw(gs::sampled_from(vec![2u8, 3, 4, 5, 6, 7]));
+    let gid = tc.draw(gs::integers::<u8>().max_value(15));
+    let oid = tc.draw(gs::integers::<u8>().max_value(63));
+    let payload = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(32));
+
+    let mut harness = PicaHarness::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+    let handle = harness.add_reset_device();
+
+    let mut frame = Vec::with_capacity(HEADER_SIZE + payload.len());
+    frame.push((mt << 5) | gid);
+    frame.push(oid);
+    frame.push(0);
+    frame.push(payload.len() as u8);
+    frame.extend_from_slice(&payload);
+
+    harness.pica.handle_packet(handle, &frame, harness.now);
+    assert!(
+        harness.pica.drain_packets().next().is_none(),
+        "non-Command MT={mt} frame must be discarded silently"
+    );
+
+    harness.send_control(handle, CoreGetDeviceInfoCmd {});
+    let info = harness.pop::<CoreGetDeviceInfoRsp>(handle);
+    assert_eq!(info.status, uci::Status::Ok);
 }

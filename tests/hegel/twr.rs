@@ -12,17 +12,76 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use hegel::TestCase;
 use hegel::generators as gs;
+use pdl_runtime::Packet;
 use pica::packets::uci::{
     self, AoaResultReq, AppConfigTlv, AppConfigTlvType, DeviceRole, DeviceType,
-    ExtendedMacTwoWaySessionInfoNtf, MacAddressMode, RssiReporting, SessionType,
-    ShortMacTwoWaySessionInfoNtf,
+    ExtendedMacTwoWaySessionInfoNtf, MacAddressMode, RssiReporting, SessionInfoNtfConfig,
+    SessionType, ShortMacTwoWaySessionInfoNtf,
 };
 use pica::{Handle, MacAddress, RangingMeasurement};
 
 use crate::common::PicaHarness;
 use crate::config::{PairwiseEstimator, twr_mac_pair, twr_session_tlvs};
+
+struct NtfBounds {
+    near: u16,
+    far: u16,
+    az_lo: i16,
+    az_hi: i16,
+    el_lo: i16,
+    el_hi: i16,
+}
+
+impl NtfBounds {
+    fn encode_aoa_bounds(&self) -> Vec<u8> {
+        [self.az_lo, self.az_hi, self.el_lo, self.el_hi]
+            .into_iter()
+            .flat_map(|deg| deg.saturating_mul(128).to_le_bytes())
+            .collect()
+    }
+
+    fn matches_trigger(
+        &self,
+        m: RangingMeasurement,
+        aoa_req: AoaResultReq,
+        ntf_config: SessionInfoNtfConfig,
+    ) -> bool {
+        let in_prox = (self.near..=self.far).contains(&m.range);
+        let in_az = (self.az_lo..=self.az_hi).contains(&m.azimuth);
+        let in_el = (self.el_lo..=self.el_hi).contains(&i16::from(m.elevation));
+        let in_aoa = match aoa_req {
+            AoaResultReq::AoaEnabled => in_az && in_el,
+            AoaResultReq::AoaEnabledAzimuthOnly => in_az,
+            AoaResultReq::AoaEnabledElevationOnly => in_el,
+            AoaResultReq::AoaDisabled => false,
+        };
+
+        match ntf_config {
+            SessionInfoNtfConfig::Disable => false,
+            SessionInfoNtfConfig::Enable => true,
+            SessionInfoNtfConfig::EnableProximityTrigger
+            | SessionInfoNtfConfig::EnableProximityEdgeTrigger => in_prox,
+            SessionInfoNtfConfig::EnableAoaTrigger | SessionInfoNtfConfig::EnableAoaEdgeTrigger => {
+                in_aoa
+            }
+            SessionInfoNtfConfig::EnableProximityAoaTrigger
+            | SessionInfoNtfConfig::EnableProximityAoaEdgeTrigger => in_prox && in_aoa,
+        }
+    }
+}
+
+fn is_edge_mode(ntf_config: SessionInfoNtfConfig) -> bool {
+    matches!(
+        ntf_config,
+        SessionInfoNtfConfig::EnableProximityEdgeTrigger
+            | SessionInfoNtfConfig::EnableAoaEdgeTrigger
+            | SessionInfoNtfConfig::EnableProximityAoaEdgeTrigger
+    )
+}
 
 fn expected_aoa_fields(measurement: RangingMeasurement, req: AoaResultReq) -> (u16, u8, u16, u8) {
     let az = (measurement.azimuth.saturating_mul(128)) as u16;
@@ -189,4 +248,279 @@ fn twr_measurement_reports_estimator_distance(tc: TestCase) {
 
     harness.stop_and_deinit_session(controller, session_id);
     harness.stop_and_deinit_session(controlee, session_id);
+}
+
+#[hegel::test]
+fn twr_ntf_trigger_bounds_and_edges(tc: TestCase) {
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let ntf_config = tc.draw(gs::sampled_from(vec![
+        SessionInfoNtfConfig::Disable,
+        SessionInfoNtfConfig::Enable,
+        SessionInfoNtfConfig::EnableProximityTrigger,
+        SessionInfoNtfConfig::EnableAoaTrigger,
+        SessionInfoNtfConfig::EnableProximityAoaTrigger,
+        SessionInfoNtfConfig::EnableProximityEdgeTrigger,
+        SessionInfoNtfConfig::EnableAoaEdgeTrigger,
+        SessionInfoNtfConfig::EnableProximityAoaEdgeTrigger,
+    ]));
+    let aoa_req = tc.draw(gs::sampled_from(vec![
+        AoaResultReq::AoaEnabled,
+        AoaResultReq::AoaEnabledAzimuthOnly,
+        AoaResultReq::AoaEnabledElevationOnly,
+    ]));
+    let a = tc.draw(gs::integers::<u16>().min_value(10).max_value(400));
+    let b = tc.draw(gs::integers::<u16>().min_value(10).max_value(400));
+    let az_a = tc.draw(gs::integers::<i16>().min_value(-180).max_value(180));
+    let az_b = tc.draw(gs::integers::<i16>().min_value(-180).max_value(180));
+    let el_a = tc.draw(gs::integers::<i16>().min_value(-90).max_value(90));
+    let el_b = tc.draw(gs::integers::<i16>().min_value(-90).max_value(90));
+    let bounds = NtfBounds {
+        near: a.min(b),
+        far: a.max(b),
+        az_lo: az_a.min(az_b),
+        az_hi: az_a.max(az_b),
+        el_lo: el_a.min(el_b),
+        el_hi: el_a.max(el_b),
+    };
+
+    let steps: Vec<RangingMeasurement> = (0..3)
+        .map(|_| RangingMeasurement {
+            range: tc.draw(gs::integers::<u16>().min_value(1).max_value(500)),
+            azimuth: tc.draw(gs::integers::<i16>().min_value(-180).max_value(180)),
+            elevation: tc.draw(gs::integers::<i8>().min_value(-90).max_value(90)),
+        })
+        .collect();
+
+    let (controller_mac, controlee_mac) = twr_mac_pair(MacAddressMode::Mode0, 1, 2);
+    let estimator = PairwiseEstimator::default();
+    let mut harness = PicaHarness::new(Box::new(estimator.clone()));
+    let controller = harness.add_reset_device();
+    let controlee = harness.add_reset_device();
+
+    harness.init_and_configure(
+        controller,
+        session_id,
+        SessionType::FiraRangingSession,
+        twr_session_tlvs(
+            DeviceRole::Initiator,
+            DeviceType::Controller,
+            MacAddressMode::Mode0,
+            controller_mac,
+            controlee_mac,
+            55,
+            vec![
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::SessionInfoNtfConfig,
+                    v: vec![ntf_config as u8],
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::AoaResultReq,
+                    v: vec![aoa_req as u8],
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::NearProximityConfig,
+                    v: bounds.near.to_le_bytes().to_vec(),
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::FarProximityConfig,
+                    v: bounds.far.to_le_bytes().to_vec(),
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::AoaBoundConfig,
+                    v: bounds.encode_aoa_bounds(),
+                },
+            ],
+        ),
+    );
+    harness.init_and_configure(
+        controlee,
+        session_id,
+        SessionType::FiraRangingSession,
+        twr_session_tlvs(
+            DeviceRole::Responder,
+            DeviceType::Controlee,
+            MacAddressMode::Mode0,
+            controlee_mac,
+            controller_mac,
+            55,
+            vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::SessionInfoNtfConfig,
+                v: vec![SessionInfoNtfConfig::Disable as u8],
+            }],
+        ),
+    );
+    harness.start_session(controlee, session_id);
+    harness.start_session(controller, session_id);
+
+    let edge_mode = is_edge_mode(ntf_config);
+    let mut was_in_bounds = false;
+    for meas in steps {
+        estimator.insert(controller, controlee, meas);
+        estimator.insert(controlee, controller, meas);
+        harness.now += Duration::from_millis(55);
+        harness.pica.tick(harness.now);
+
+        let in_bounds = bounds.matches_trigger(meas, aoa_req, ntf_config);
+        let expect_emit = if edge_mode {
+            let changed = in_bounds != was_in_bounds;
+            was_in_bounds = in_bounds;
+            changed
+        } else {
+            in_bounds
+        };
+
+        let emitted: Vec<_> = harness
+            .pica
+            .drain_packets()
+            .filter(|(h, _)| *h == controller)
+            .collect();
+        if expect_emit {
+            assert_eq!(
+                emitted.len(),
+                1,
+                "expected SessionInfoNtf for {ntf_config:?}"
+            );
+            let (_, pkt) = emitted.first().expect("checked len");
+            let ntf = ShortMacTwoWaySessionInfoNtf::decode_full(pkt)
+                .expect("decode ShortMacTwoWaySessionInfoNtf");
+            assert_eq!(ntf.two_way_ranging_measurements.len(), 1);
+            let reported = ntf
+                .two_way_ranging_measurements
+                .first()
+                .expect("checked len");
+            assert_eq!(reported.distance, meas.range);
+        } else {
+            assert!(
+                emitted.is_empty(),
+                "expected no SessionInfoNtf for {ntf_config:?}"
+            );
+        }
+    }
+
+    harness.stop_and_deinit_session(controller, session_id);
+    harness.stop_and_deinit_session(controlee, session_id);
+}
+
+#[test]
+fn twr_aoa_disabled_falls_back_to_proximity_or_silence() {
+    let bounds = NtfBounds {
+        near: 50,
+        far: 150,
+        az_lo: -10,
+        az_hi: 10,
+        el_lo: -10,
+        el_hi: 10,
+    };
+    let in_prox_outside_aoa = RangingMeasurement {
+        range: 100,
+        azimuth: 45,
+        elevation: 45,
+    };
+    let out_of_prox_in_aoa = RangingMeasurement {
+        range: 250,
+        azimuth: 0,
+        elevation: 0,
+    };
+    let steps = [in_prox_outside_aoa, in_prox_outside_aoa, out_of_prox_in_aoa];
+    let cases = [
+        (
+            SessionInfoNtfConfig::EnableAoaTrigger,
+            [false, false, false],
+        ),
+        (
+            SessionInfoNtfConfig::EnableAoaEdgeTrigger,
+            [false, false, false],
+        ),
+        (
+            SessionInfoNtfConfig::EnableProximityAoaTrigger,
+            [true, true, false],
+        ),
+        (
+            SessionInfoNtfConfig::EnableProximityAoaEdgeTrigger,
+            [true, false, true],
+        ),
+    ];
+
+    let (controller_mac, controlee_mac) = twr_mac_pair(MacAddressMode::Mode0, 3, 4);
+    for (idx, (ntf_config, expected_emits)) in cases.into_iter().enumerate() {
+        let session_id = 0xA000 + idx as u32;
+        let estimator = PairwiseEstimator::default();
+        let mut harness = PicaHarness::new(Box::new(estimator.clone()));
+        let controller = harness.add_reset_device();
+        let controlee = harness.add_reset_device();
+        harness.init_and_configure(
+            controller,
+            session_id,
+            SessionType::FiraRangingSession,
+            twr_session_tlvs(
+                DeviceRole::Initiator,
+                DeviceType::Controller,
+                MacAddressMode::Mode0,
+                controller_mac,
+                controlee_mac,
+                55,
+                vec![
+                    AppConfigTlv {
+                        cfg_id: AppConfigTlvType::SessionInfoNtfConfig,
+                        v: vec![ntf_config as u8],
+                    },
+                    AppConfigTlv {
+                        cfg_id: AppConfigTlvType::AoaResultReq,
+                        v: vec![AoaResultReq::AoaDisabled as u8],
+                    },
+                    AppConfigTlv {
+                        cfg_id: AppConfigTlvType::NearProximityConfig,
+                        v: bounds.near.to_le_bytes().to_vec(),
+                    },
+                    AppConfigTlv {
+                        cfg_id: AppConfigTlvType::FarProximityConfig,
+                        v: bounds.far.to_le_bytes().to_vec(),
+                    },
+                    AppConfigTlv {
+                        cfg_id: AppConfigTlvType::AoaBoundConfig,
+                        v: bounds.encode_aoa_bounds(),
+                    },
+                ],
+            ),
+        );
+        harness.init_and_configure(
+            controlee,
+            session_id,
+            SessionType::FiraRangingSession,
+            twr_session_tlvs(
+                DeviceRole::Responder,
+                DeviceType::Controlee,
+                MacAddressMode::Mode0,
+                controlee_mac,
+                controller_mac,
+                55,
+                vec![AppConfigTlv {
+                    cfg_id: AppConfigTlvType::SessionInfoNtfConfig,
+                    v: vec![SessionInfoNtfConfig::Disable as u8],
+                }],
+            ),
+        );
+        harness.start_session(controlee, session_id);
+        harness.start_session(controller, session_id);
+
+        for (meas, expect_emit) in steps.into_iter().zip(expected_emits) {
+            estimator.insert(controller, controlee, meas);
+            estimator.insert(controlee, controller, meas);
+            harness.now += Duration::from_millis(55);
+            harness.pica.tick(harness.now);
+            let emitted_count = harness
+                .pica
+                .drain_packets()
+                .filter(|(h, _)| *h == controller)
+                .count();
+            assert_eq!(
+                emitted_count == 1,
+                expect_emit,
+                "unexpected emission for {ntf_config:?} with AoA disabled"
+            );
+        }
+
+        harness.stop_and_deinit_session(controller, session_id);
+        harness.stop_and_deinit_session(controlee, session_id);
+    }
 }
