@@ -90,9 +90,12 @@ pub trait RangingEstimator: Send + Sync {
     fn estimate(&self, left: &Handle, right: &Handle) -> Option<RangingMeasurement>;
 }
 
+const PBF_MASK: u8 = 0x10;
+const OID_MASK: u8 = 0x3f;
+
 struct DeviceEntry {
     device: Device,
-    rx_buffer: Option<Vec<u8>>,
+    rx_buffer: Option<((u8, u8), Vec<u8>)>,
 }
 
 impl DeviceEntry {
@@ -103,7 +106,8 @@ impl DeviceEntry {
         }
     }
 
-    /// Buffers fragmented inbound UCI control packets until [`PacketBoundaryFlag::Complete`] and passes data packets through.
+    /// Buffers fragmented inbound UCI control commands until [`PacketBoundaryFlag::Complete`],
+    /// passes data packets through, and drops non-command control frames.
     fn reassemble(&mut self, packet: &[u8]) -> Option<UciPacket> {
         let Some(header_bytes) = packet.get(..COMMON_HEADER_SIZE) else {
             let len = packet.len();
@@ -116,7 +120,7 @@ impl DeviceEntry {
             tracing::warn!("Failed to decode common packet header");
             return None;
         };
-        let Some(payload) = packet.get(HEADER_SIZE..) else {
+        let Some((&[b0, b1, _, _], payload)) = packet.split_first_chunk::<HEADER_SIZE>() else {
             let len = packet.len();
             tracing::warn!("Packet shorter than header size ({HEADER_SIZE} bytes): {len}");
             return None;
@@ -124,15 +128,28 @@ impl DeviceEntry {
         if header.mt == MessageType::Data {
             return Some(packet.to_vec());
         }
-
-        match &mut self.rx_buffer {
-            Some(rx_buffer) => rx_buffer.extend_from_slice(payload),
-            None => self.rx_buffer = Some(packet.to_vec()),
+        if header.mt != MessageType::Command {
+            tracing::warn!("Ignoring non-command control packet: {:?}", header.mt);
+            return None;
         }
 
+        let seg_key = (b0 & !PBF_MASK, b1 & OID_MASK);
+        let assembled = match self.rx_buffer.take() {
+            Some((key, mut buf)) if key == seg_key => {
+                buf.extend_from_slice(payload);
+                buf
+            }
+            Some(_) => {
+                tracing::warn!("Discarding incomplete control command due to mismatched segment");
+                packet.to_vec()
+            }
+            None => packet.to_vec(),
+        };
+
         if header.pbf == PacketBoundaryFlag::Complete {
-            self.rx_buffer.take()
+            Some(assembled)
         } else {
+            self.rx_buffer = Some((seg_key, assembled));
             None
         }
     }
@@ -237,7 +254,6 @@ impl Pica {
                 return;
             };
 
-            const PBF_MASK: u8 = 0x10;
             let common_header = (common_header & !PBF_MASK) | ((pbf as u8) << 4);
             let header = match mt {
                 MessageType::Data => {
@@ -419,5 +435,35 @@ impl Pica {
         tracing::debug!("[{handle}] Destroy anchor");
 
         self.anchors.remove(&handle).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reassemble_ignores_interleaved_non_command_frame() {
+        let mut entry = DeviceEntry::new(Device::new(0));
+        let seg1 = [0x31, 0x03, 0x00, 0x02, 0xAA, 0xBB];
+        let interleaved_rsp_pbf1 = [0x50, 0x02, 0x00, 0x01, 0xFF];
+        let seg2 = [0x21, 0x03, 0x00, 0x02, 0xCC, 0xDD];
+
+        assert_eq!(entry.reassemble(&seg1), None);
+        assert_eq!(entry.reassemble(&interleaved_rsp_pbf1), None);
+        assert_eq!(
+            entry.reassemble(&seg2),
+            Some(vec![0x31, 0x03, 0x00, 0x02, 0xAA, 0xBB, 0xCC, 0xDD])
+        );
+    }
+
+    #[test]
+    fn reassemble_discards_stale_partial_command_on_mismatched_segment() {
+        let mut entry = DeviceEntry::new(Device::new(0));
+        let partial_set_cfg = [0x31, 0x03, 0x00, 0x02, 0xAA, 0xBB];
+        let reset_cmd = [0x20, 0x00, 0x00, 0x01, 0x00];
+
+        assert_eq!(entry.reassemble(&partial_set_cfg), None);
+        assert_eq!(entry.reassemble(&reset_cmd), Some(reset_cmd.to_vec()));
     }
 }
