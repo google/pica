@@ -34,6 +34,7 @@ fn data_transfer_delivers_arbitrary_payload(tc: TestCase) {
     let payload_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(2500));
     let pattern = tc.draw(gs::vecs(gs::integers::<u8>()).min_size(1).max_size(64));
     let standalone = tc.draw(gs::booleans());
+    let responder_sends = tc.draw(gs::booleans());
     let repetition_count = tc.draw(gs::integers::<u8>().max_value(2));
     let status_ntf_config = tc.draw(gs::sampled_from(vec![
         SessionDataTransferStatusNtfConfig::Disable,
@@ -59,6 +60,25 @@ fn data_transfer_delivers_arbitrary_payload(tc: TestCase) {
     let controller = harness.add_reset_device();
     let controlee = harness.add_reset_device();
 
+    let sender_extra = vec![
+        AppConfigTlv {
+            cfg_id: AppConfigTlvType::SessionInfoNtfConfig,
+            v: vec![SessionInfoNtfConfig::Disable as u8],
+        },
+        AppConfigTlv {
+            cfg_id: AppConfigTlvType::SessionDataTransferStatusNtfConfig,
+            v: vec![status_ntf_config as u8],
+        },
+        AppConfigTlv {
+            cfg_id: AppConfigTlvType::DataRepetitionCount,
+            v: vec![repetition_count],
+        },
+    ];
+    let receiver_extra = vec![AppConfigTlv {
+        cfg_id: AppConfigTlvType::SessionInfoNtfConfig,
+        v: vec![SessionInfoNtfConfig::Disable as u8],
+    }];
+
     harness.init_and_configure(
         controller,
         session_id,
@@ -70,20 +90,11 @@ fn data_transfer_delivers_arbitrary_payload(tc: TestCase) {
             controller_mac,
             controlee_mac,
             55,
-            vec![
-                AppConfigTlv {
-                    cfg_id: AppConfigTlvType::SessionInfoNtfConfig,
-                    v: vec![SessionInfoNtfConfig::Disable as u8],
-                },
-                AppConfigTlv {
-                    cfg_id: AppConfigTlvType::SessionDataTransferStatusNtfConfig,
-                    v: vec![status_ntf_config as u8],
-                },
-                AppConfigTlv {
-                    cfg_id: AppConfigTlvType::DataRepetitionCount,
-                    v: vec![repetition_count],
-                },
-            ],
+            if responder_sends {
+                receiver_extra.clone()
+            } else {
+                sender_extra.clone()
+            },
         ),
     );
     harness.init_and_configure(
@@ -97,23 +108,30 @@ fn data_transfer_delivers_arbitrary_payload(tc: TestCase) {
             controlee_mac,
             controller_mac,
             55,
-            vec![AppConfigTlv {
-                cfg_id: AppConfigTlvType::SessionInfoNtfConfig,
-                v: vec![SessionInfoNtfConfig::Disable as u8],
-            }],
+            if responder_sends {
+                sender_extra
+            } else {
+                receiver_extra
+            },
         ),
     );
 
     harness.start_session(controlee, session_id);
     harness.start_session(controller, session_id);
 
+    let (sender, receiver, sender_addr, receiver_addr) = if responder_sends {
+        (controlee, controller, controlee_addr, controller_addr)
+    } else {
+        (controller, controlee, controller_addr, controlee_addr)
+    };
+
     harness.send_control(
-        controller,
+        sender,
         SessionQueryMaxDataSizeInRangingCmd {
             session_token: session_id,
         },
     );
-    let max_size_rsp = harness.pop::<SessionQueryMaxDataSizeInRangingRsp>(controller);
+    let max_size_rsp = harness.pop::<SessionQueryMaxDataSizeInRangingRsp>(sender);
     assert_eq!(max_size_rsp.status, Status::Ok);
     assert_eq!(max_size_rsp.session_token, session_id);
     assert_eq!(
@@ -124,11 +142,11 @@ fn data_transfer_delivers_arbitrary_payload(tc: TestCase) {
     let payload: Vec<u8> = (0..payload_len)
         .map(|i| pattern.get(i % pattern.len()).copied().unwrap_or(0) ^ (i as u8))
         .collect();
-    let fragments = encode_data_snd_fragments(session_id, controlee_addr, seq_num, payload.clone());
+    let fragments = encode_data_snd_fragments(session_id, receiver_addr, seq_num, payload.clone());
     for (idx, pkt) in fragments.iter().enumerate() {
         let is_last = idx + 1 == fragments.len();
-        harness.pica.handle_packet(controller, pkt, harness.now);
-        let credit = harness.pop::<SessionDataCreditNtf>(controller);
+        harness.pica.handle_packet(sender, pkt, harness.now);
+        let credit = harness.pop::<SessionDataCreditNtf>(sender);
         assert_eq!(credit.session_token, session_id);
         assert_eq!(
             credit.credit_availability,
@@ -143,10 +161,10 @@ fn data_transfer_delivers_arbitrary_payload(tc: TestCase) {
     // Sending another message while credit is exhausted must report ErrorNoCreditAvailable
     // without disrupting the in-flight transfer.
     let extra_seq = seq_num.wrapping_add(1);
-    for pkt in encode_data_snd_fragments(session_id, controlee_addr, extra_seq, vec![0xAA]) {
-        harness.pica.handle_packet(controller, &pkt, harness.now);
+    for pkt in encode_data_snd_fragments(session_id, receiver_addr, extra_seq, vec![0xAA]) {
+        harness.pica.handle_packet(sender, &pkt, harness.now);
     }
-    let no_credit = harness.pop::<SessionDataTransferStatusNtf>(controller);
+    let no_credit = harness.pop::<SessionDataTransferStatusNtf>(sender);
     assert_eq!(
         no_credit.status,
         DataTransferNtfStatusCode::UciDataTransferStatusErrorNoCreditAvailable
@@ -154,15 +172,15 @@ fn data_transfer_delivers_arbitrary_payload(tc: TestCase) {
     assert_eq!(no_credit.uci_sequence_number, extra_seq);
 
     for tx in 1..=repetition_count {
-        let rcv = harness.tick_until::<DataMessageRcv>(controlee);
+        let rcv = harness.tick_until::<DataMessageRcv>(receiver);
         assert_eq!(rcv.session_handle, session_id);
         assert_eq!(rcv.status, DataRcvStatusCode::UciStatusSuccess);
-        assert_eq!(rcv.source_address, controller_addr);
+        assert_eq!(rcv.source_address, sender_addr);
         assert_eq!(rcv.data_sequence_number, seq_num);
         assert_eq!(rcv.application_data, payload);
 
         if status_ntf_config == SessionDataTransferStatusNtfConfig::Enable {
-            let rep_ntf = harness.pop::<SessionDataTransferStatusNtf>(controller);
+            let rep_ntf = harness.pop::<SessionDataTransferStatusNtf>(sender);
             assert_eq!(
                 rep_ntf.status,
                 DataTransferNtfStatusCode::UciDataTransferStatusRepetitionOk
@@ -171,26 +189,26 @@ fn data_transfer_delivers_arbitrary_payload(tc: TestCase) {
             assert_eq!(rep_ntf.uci_sequence_number, seq_num);
         } else {
             assert!(
-                !harness.has_queued::<SessionDataTransferStatusNtf>(controller),
+                !harness.has_queued::<SessionDataTransferStatusNtf>(sender),
                 "RepetitionOk NTF must be suppressed when status NTF config is Disable"
             );
         }
     }
 
-    let rcv = harness.tick_until::<DataMessageRcv>(controlee);
+    let rcv = harness.tick_until::<DataMessageRcv>(receiver);
     assert_eq!(rcv.session_handle, session_id);
     assert_eq!(rcv.status, DataRcvStatusCode::UciStatusSuccess);
-    assert_eq!(rcv.source_address, controller_addr);
+    assert_eq!(rcv.source_address, sender_addr);
     assert_eq!(rcv.data_sequence_number, seq_num);
     assert_eq!(rcv.application_data, payload);
 
     assert_eq!(
         harness
-            .pop::<SessionDataCreditNtf>(controller)
+            .pop::<SessionDataCreditNtf>(sender)
             .credit_availability,
         CreditAvailability::CreditAvailable
     );
-    let status_ntf = harness.pop::<SessionDataTransferStatusNtf>(controller);
+    let status_ntf = harness.pop::<SessionDataTransferStatusNtf>(sender);
     assert_eq!(
         status_ntf.status,
         DataTransferNtfStatusCode::UciDataTransferStatusOk
