@@ -551,3 +551,104 @@ fn ranging_round_usage_matches_advertised_capabilities(tc: TestCase) {
         );
     }
 }
+
+#[hegel::test]
+fn advertised_capabilities_match_app_config_acceptance(tc: TestCase) {
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let sts_value = tc.draw(gs::integers::<u8>());
+    let multi_node_value = tc.draw(gs::integers::<u8>());
+    let time_struct_value = tc.draw(gs::integers::<u8>());
+    let schedule_value = tc.draw(gs::integers::<u8>());
+    let rframe_value = tc.draw(gs::integers::<u8>());
+    let channel_value = tc.draw(gs::integers::<u8>());
+
+    let (mut harness, handle) = setup_idle_controller(session_id, ScheduleMode::TimeScheduled);
+    harness.send_control(handle, CoreGetCapsInfoCmd {});
+    let caps = harness.pop::<CoreGetCapsInfoRsp>(handle);
+    assert_eq!(caps.status, uci::Status::Ok);
+
+    let cap_u8 = |tag: CapTlvType| -> u8 {
+        caps.tlvs
+            .iter()
+            .find(|t| t.t == tag)
+            .and_then(|t| t.v.first().copied())
+            .expect("1-byte capability mask")
+    };
+
+    let bit_flag = |mask: u8, v: u8| v < 8 && (mask & (1u8 << v)) != 0;
+    let channel_bit = match channel_value {
+        5 => Some(0u8),
+        6 => Some(1),
+        8 => Some(2),
+        9 => Some(3),
+        10 => Some(4),
+        12 => Some(5),
+        13 => Some(6),
+        14 => Some(7),
+        _ => None,
+    };
+    let channel_mask = cap_u8(CapTlvType::SupportedChannels);
+
+    let checks = [
+        (
+            AppConfigTlvType::StsConfig,
+            sts_value,
+            bit_flag(cap_u8(CapTlvType::SupportedStsConfig), sts_value),
+        ),
+        (
+            AppConfigTlvType::MultiNodeMode,
+            multi_node_value,
+            bit_flag(
+                cap_u8(CapTlvType::SupportedMultiNodeModes),
+                multi_node_value,
+            ),
+        ),
+        (
+            AppConfigTlvType::RangingTimeStruct,
+            time_struct_value,
+            bit_flag(
+                cap_u8(CapTlvType::SupportedRangingTimeStruct),
+                time_struct_value,
+            ),
+        ),
+        (
+            AppConfigTlvType::ScheduleMode,
+            schedule_value,
+            bit_flag(cap_u8(CapTlvType::SupportedScheduledMode), schedule_value),
+        ),
+        (
+            AppConfigTlvType::RframeConfig,
+            rframe_value,
+            bit_flag(cap_u8(CapTlvType::SupportedRframeConfig), rframe_value),
+        ),
+        (
+            AppConfigTlvType::ChannelNumber,
+            channel_value,
+            channel_bit.is_some_and(|bit| (channel_mask & (1u8 << bit)) != 0),
+        ),
+    ];
+
+    for (cfg_id, value, advertised) in checks {
+        harness.send_control(
+            handle,
+            SessionSetAppConfigCmd {
+                session_token: session_id,
+                tlvs: vec![AppConfigTlv {
+                    cfg_id,
+                    v: vec![value],
+                }],
+            },
+        );
+        let rsp = harness.pop::<SessionSetAppConfigRsp>(handle);
+        if advertised {
+            assert_eq!(rsp.status, uci::Status::Ok, "{cfg_id:?}={value}");
+            assert!(rsp.cfg_status.is_empty());
+        } else {
+            assert_eq!(rsp.status, uci::Status::InvalidParam, "{cfg_id:?}={value}");
+            assert_eq!(
+                rsp.cfg_status.first().map(|s| (s.cfg_id, s.status)),
+                Some((cfg_id, uci::Status::InvalidParam))
+            );
+        }
+    }
+}
