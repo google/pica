@@ -570,7 +570,8 @@ impl Pica {
         else {
             return;
         };
-        let data_peer_handle = self.resolve_data_transfer_peer(device_handle, session_id, session);
+        let data_peer_handles =
+            self.resolve_data_transfer_peers(device_handle, session_id, session);
 
         let Some(entry) = self.devices.get_mut(&device_handle) else {
             return;
@@ -580,11 +581,11 @@ impl Pica {
             return;
         };
 
-        let (peer_data_packet, mut local_packets) =
-            session.step_data_transfer(session_id, data_peer_handle);
+        let (peer_data_packets, mut local_packets) =
+            session.step_data_transfer(session_id, &data_peer_handles);
         let effects = finish_twr_round(device, session_id, measurements, &mut local_packets);
 
-        if let Some((peer_handle, packet)) = peer_data_packet {
+        for (peer_handle, packet) in peer_data_packets {
             self.send_packet(peer_handle, packet);
         }
         for packet in local_packets {

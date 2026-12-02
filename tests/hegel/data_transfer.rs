@@ -14,17 +14,20 @@
 
 use hegel::TestCase;
 use hegel::generators as gs;
+use pica::MacAddress;
 use pica::packets::uci::{
-    AppConfigTlv, AppConfigTlvType, CreditAvailability, DataMessageRcv, DataRcvStatusCode,
-    DataTransferNtfStatusCode, DeviceRole, DeviceType, MAX_DATA_PACKET_PAYLOAD_SIZE,
-    MacAddressMode, SessionDataCreditNtf, SessionDataTransferStatusNtf,
-    SessionDataTransferStatusNtfConfig, SessionInfoNtfConfig, SessionQueryMaxDataSizeInRangingCmd,
-    SessionQueryMaxDataSizeInRangingRsp, SessionType, Status,
+    AppConfigTlv, AppConfigTlvType, ChannelNumber, CreditAvailability, DataMessageRcv,
+    DataRcvStatusCode, DataTransferNtfStatusCode, DeviceRole, DeviceType,
+    MAX_DATA_PACKET_PAYLOAD_SIZE, MacAddressMode, MultiNodeMode, RangingRoundUsage,
+    SessionDataCreditNtf, SessionDataTransferStatusNtf, SessionDataTransferStatusNtfConfig,
+    SessionInfoNtfConfig, SessionQueryMaxDataSizeInRangingCmd, SessionQueryMaxDataSizeInRangingRsp,
+    SessionType, Status,
 };
 
 use crate::common::{FixedEstimator, PicaHarness};
 use crate::config::{
-    SAMPLE_MEASUREMENT, encode_data_snd_fragments, twr_mac_pair, twr_session_tlvs,
+    SAMPLE_MEASUREMENT, TwrSessionSpec, encode_data_snd_fragments, twr_mac_pair, twr_session_tlvs,
+    twr_spec_to_tlvs,
 };
 
 #[hegel::test]
@@ -218,4 +221,139 @@ fn data_transfer_delivers_arbitrary_payload(tc: TestCase) {
 
     harness.stop_and_deinit_session(controller, session_id);
     harness.stop_and_deinit_session(controlee, session_id);
+}
+
+#[hegel::test]
+fn o2m_controller_broadcast_delivers_to_all_active_controlees(tc: TestCase) {
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let seq_num = tc.draw(gs::integers::<u16>());
+    let payload_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(1500));
+    let seed = tc.draw(gs::integers::<u8>());
+    let standalone = tc.draw(gs::booleans());
+    let repetition_count = tc.draw(gs::integers::<u8>().max_value(2));
+    let num_controlees = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+    let mac_mode = tc.draw(gs::sampled_from(vec![
+        MacAddressMode::Mode0,
+        MacAddressMode::Mode2,
+    ]));
+
+    let make_mac = |idx: u8| match mac_mode {
+        MacAddressMode::Mode2 => MacAddress::Extended([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0, idx]),
+        _ => MacAddress::Short([0x40, idx]),
+    };
+    let controller_mac = make_mac(1);
+    let controller_addr = u64::from(controller_mac);
+    let broadcast_addr: u64 = match mac_mode {
+        MacAddressMode::Mode2 => u64::MAX,
+        _ => u64::from(u16::MAX),
+    };
+    let controlee_macs: Vec<MacAddress> = (0..num_controlees as u8)
+        .map(|i| make_mac(10 + i))
+        .collect();
+
+    let session_type = if standalone {
+        SessionType::FiraDataTransferSession
+    } else {
+        SessionType::FiraRangingAndInBandDataSession
+    };
+
+    let mut harness = PicaHarness::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+    let controller = harness.add_reset_device();
+    let ctrl_tlvs: Vec<AppConfigTlv> = twr_spec_to_tlvs(&TwrSessionSpec {
+        role: DeviceRole::Initiator,
+        dev_type: DeviceType::Controller,
+        mac_mode,
+        multi_node_mode: MultiNodeMode::OneToMany,
+        ranging_round_usage: RangingRoundUsage::DsTwrDeferredMode,
+        channel: ChannelNumber::ChannelNumber9,
+        local_mac: controller_mac,
+        dst_macs: controlee_macs.clone(),
+        duration_ms: 55,
+        max_measurements: 0,
+        block_stride: 0,
+    })
+    .into_iter()
+    .chain([
+        AppConfigTlv {
+            cfg_id: AppConfigTlvType::SessionInfoNtfConfig,
+            v: vec![SessionInfoNtfConfig::Disable as u8],
+        },
+        AppConfigTlv {
+            cfg_id: AppConfigTlvType::DataRepetitionCount,
+            v: vec![repetition_count],
+        },
+    ])
+    .collect();
+    harness.init_and_configure(controller, session_id, session_type, ctrl_tlvs);
+
+    let mut controlees = Vec::with_capacity(num_controlees);
+    for &mac in &controlee_macs {
+        let handle = harness.add_reset_device();
+        let clee_tlvs: Vec<AppConfigTlv> = twr_spec_to_tlvs(&TwrSessionSpec {
+            role: DeviceRole::Responder,
+            dev_type: DeviceType::Controlee,
+            mac_mode,
+            multi_node_mode: MultiNodeMode::OneToMany,
+            ranging_round_usage: RangingRoundUsage::DsTwrDeferredMode,
+            channel: ChannelNumber::ChannelNumber9,
+            local_mac: mac,
+            dst_macs: vec![controller_mac],
+            duration_ms: 55,
+            max_measurements: 0,
+            block_stride: 0,
+        })
+        .into_iter()
+        .chain([AppConfigTlv {
+            cfg_id: AppConfigTlvType::SessionInfoNtfConfig,
+            v: vec![SessionInfoNtfConfig::Disable as u8],
+        }])
+        .collect();
+        harness.init_and_configure(handle, session_id, session_type, clee_tlvs);
+        harness.start_session(handle, session_id);
+        controlees.push(handle);
+    }
+    harness.start_session(controller, session_id);
+
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|i| seed.wrapping_add((i % 251) as u8))
+        .collect();
+    let fragments = encode_data_snd_fragments(session_id, broadcast_addr, seq_num, payload.clone());
+    for (idx, pkt) in fragments.iter().enumerate() {
+        let is_last = idx + 1 == fragments.len();
+        harness.pica.handle_packet(controller, pkt, harness.now);
+        let credit = harness.pop::<SessionDataCreditNtf>(controller);
+        assert_eq!(
+            credit.credit_availability,
+            if is_last {
+                CreditAvailability::CreditNotAvailable
+            } else {
+                CreditAvailability::CreditAvailable
+            }
+        );
+    }
+
+    for _ in 0..=repetition_count {
+        for &peer in &controlees {
+            let rcv = harness.tick_until::<DataMessageRcv>(peer);
+            assert_eq!(rcv.session_handle, session_id);
+            assert_eq!(rcv.status, DataRcvStatusCode::UciStatusSuccess);
+            assert_eq!(rcv.source_address, controller_addr);
+            assert_eq!(rcv.data_sequence_number, seq_num);
+            assert_eq!(rcv.application_data, payload);
+        }
+    }
+
+    assert_eq!(
+        harness
+            .pop::<SessionDataCreditNtf>(controller)
+            .credit_availability,
+        CreditAvailability::CreditAvailable
+    );
+    let status_ntf = harness.pop::<SessionDataTransferStatusNtf>(controller);
+    assert_eq!(
+        status_ntf.status,
+        DataTransferNtfStatusCode::UciDataTransferStatusOk
+    );
+    assert_eq!(status_ntf.tx_count, repetition_count + 1);
+    assert_eq!(status_ntf.uci_sequence_number, seq_num);
 }
