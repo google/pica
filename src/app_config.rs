@@ -32,6 +32,8 @@ pub enum AppConfigError {
     OutOfRange { id: uci::AppConfigTlvType },
     #[error("mac_address_mode {0:?} is not supported")]
     UnsupportedMacAddressMode(uci::MacAddressMode),
+    #[error("ranging_round_usage {0:?} is not supported")]
+    UnsupportedRangingRoundUsage(uci::RangingRoundUsage),
     #[error("unsupported app config parameter {0:?}")]
     UnsupportedParameter(uci::AppConfigTlvType),
 }
@@ -508,7 +510,16 @@ impl AppConfig {
         match id {
             uci::AppConfigTlvType::DeviceType => try_parse_enum::<uci::DeviceType>(id, value),
             uci::AppConfigTlvType::RangingRoundUsage => {
-                try_parse_enum::<uci::RangingRoundUsage>(id, value)
+                let byte = try_parse_u8(id, value)?;
+                let usage = uci::RangingRoundUsage::try_from(byte)
+                    .map_err(|value| AppConfigError::InvalidEnumValue { id, value })?;
+                if !crate::device::capabilities::DEFAULT_CAPS_INFO
+                    .ranging_methods
+                    .contains(&usage)
+                {
+                    return Err(AppConfigError::UnsupportedRangingRoundUsage(usage));
+                }
+                Ok(Bytes::copy_from_slice(value))
             }
             uci::AppConfigTlvType::StsConfig => try_parse_enum::<uci::StsConfig>(id, value),
             uci::AppConfigTlvType::MultiNodeMode => try_parse_enum::<uci::MultiNodeMode>(id, value),
@@ -1839,5 +1850,35 @@ mod tests {
         cfg.set(uci::AppConfigTlvType::DeviceMacAddress, &LOCAL_SHORT_MAC)
             .unwrap();
         assert!(cfg.has_mandatory_parameters());
+    }
+
+    #[test]
+    fn ranging_round_usage_rejects_unimplemented_modes() {
+        let mut cfg = fira_config();
+        for supported in [
+            uci::RangingRoundUsage::SsTwrDeferredMode,
+            uci::RangingRoundUsage::DsTwrDeferredMode,
+            uci::RangingRoundUsage::SsTwrNonDeferredMode,
+            uci::RangingRoundUsage::DsTwrNonDeferredMode,
+            uci::RangingRoundUsage::OneWayRangingDlTdoa,
+        ] {
+            assert_eq!(
+                cfg.set(uci::AppConfigTlvType::RangingRoundUsage, &[supported as u8]),
+                Ok(())
+            );
+        }
+        for unsupported in [
+            uci::RangingRoundUsage::OwrAoaMeasurement,
+            uci::RangingRoundUsage::EssTwrNonDeferred,
+            uci::RangingRoundUsage::AdsTwrNonDeferred,
+        ] {
+            assert_eq!(
+                cfg.set(
+                    uci::AppConfigTlvType::RangingRoundUsage,
+                    &[unsupported as u8],
+                ),
+                Err(AppConfigError::UnsupportedRangingRoundUsage(unsupported))
+            );
+        }
     }
 }

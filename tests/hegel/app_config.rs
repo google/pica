@@ -16,11 +16,12 @@ use hegel::TestCase;
 use hegel::generators as gs;
 use pica::MacAddress;
 use pica::packets::uci::{
-    self, AppConfigTlv, AppConfigTlvType, DeviceRole, DeviceType, MacAddressMode, MultiNodeMode,
-    PsduDataRate, RangingRoundUsage, ReasonCode, ScheduleMode, SessionGetAppConfigCmd,
-    SessionGetAppConfigRsp, SessionGetStateCmd, SessionGetStateRsp, SessionInitCmd, SessionInitRsp,
-    SessionSetAppConfigCmd, SessionSetAppConfigRsp, SessionStartCmd, SessionStartRsp, SessionState,
-    SessionStatusNtf, SessionType, ShortMacTwoWaySessionInfoNtf,
+    self, AppConfigTlv, AppConfigTlvType, CapTlvType, CoreGetCapsInfoCmd, CoreGetCapsInfoRsp,
+    DeviceRole, DeviceType, MacAddressMode, MultiNodeMode, PsduDataRate, RangingRoundUsage,
+    ReasonCode, ScheduleMode, SessionGetAppConfigCmd, SessionGetAppConfigRsp, SessionGetStateCmd,
+    SessionGetStateRsp, SessionInitCmd, SessionInitRsp, SessionSetAppConfigCmd,
+    SessionSetAppConfigRsp, SessionStartCmd, SessionStartRsp, SessionState, SessionStatusNtf,
+    SessionType, ShortMacTwoWaySessionInfoNtf,
 };
 
 use crate::common::{FixedEstimator, PicaHarness};
@@ -505,4 +506,48 @@ fn dl_tdoa_config_succeeds_without_device_type(tc: TestCase) {
             },
         ],
     );
+}
+
+#[hegel::test]
+fn ranging_round_usage_matches_advertised_capabilities(tc: TestCase) {
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let usage = tc.draw(gs::integers::<u8>());
+
+    let (mut harness, handle) = setup_idle_controller(session_id, ScheduleMode::TimeScheduled);
+    harness.send_control(handle, CoreGetCapsInfoCmd {});
+    let caps = harness.pop::<CoreGetCapsInfoRsp>(handle);
+    assert_eq!(caps.status, uci::Status::Ok);
+    let mask_bytes = caps
+        .tlvs
+        .iter()
+        .find(|t| t.t == CapTlvType::SupportedRangingMethod)
+        .and_then(|t| t.v.first_chunk::<2>().copied())
+        .expect("2-byte SupportedRangingMethod capability");
+    let supported_mask = u16::from_le_bytes(mask_bytes);
+    let advertised = usage < 16 && (supported_mask & (1u16 << usage)) != 0;
+
+    harness.send_control(
+        handle,
+        SessionSetAppConfigCmd {
+            session_token: session_id,
+            tlvs: vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::RangingRoundUsage,
+                v: vec![usage],
+            }],
+        },
+    );
+    let rsp = harness.pop::<SessionSetAppConfigRsp>(handle);
+    if advertised {
+        assert_eq!(rsp.status, uci::Status::Ok);
+        assert!(rsp.cfg_status.is_empty());
+    } else {
+        assert_eq!(rsp.status, uci::Status::InvalidParam);
+        assert_eq!(
+            rsp.cfg_status.first().map(|s| (s.cfg_id, s.status)),
+            Some((
+                AppConfigTlvType::RangingRoundUsage,
+                uci::Status::InvalidParam
+            ))
+        );
+    }
 }
