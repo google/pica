@@ -1757,6 +1757,11 @@ impl HostModel {
                 let rsp: SessionUpdateControllerMulticastListRsp =
                     UciMonitor::decode_response(&pkts, ctrl_h);
                 assert_eq!(rsp.status, Status::Failed);
+                let expected_status = vec![ControleeStatus {
+                    mac_address: short_address,
+                    status: MulticastUpdateStatus::ErrorSubSessionKeyNotApplicable,
+                }];
+                assert_eq!(rsp.controlee_status, expected_status);
                 let ntf = pkts
                     .iter()
                     .filter_map(|(h, bytes)| {
@@ -1766,13 +1771,7 @@ impl HostModel {
                     })
                     .next()
                     .expect("expected multicast NTF for unsupported sub-session key");
-                assert_eq!(
-                    ntf.controlee_status,
-                    vec![ControleeStatus {
-                        mac_address: short_address,
-                        status: MulticastUpdateStatus::ErrorSubSessionKeyNotApplicable,
-                    }]
-                );
+                assert_eq!(ntf.controlee_status, expected_status);
             }
             _ => {
                 let temp_id = 0x7000_0002;

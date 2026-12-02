@@ -515,11 +515,11 @@ impl Device {
                             status = uci::Status::Failed;
                             update_status = MulticastUpdateStatus::ErrorAddressAlreadyPresent;
                         }
-                        controlee_status_rsp.push(ControleeStatus {
-                            mac_address: controlee.short_address,
-                            status: update_status,
-                        });
                     }
+                    controlee_status_rsp.push(ControleeStatus {
+                        mac_address: controlee.short_address,
+                        status: update_status,
+                    });
                 }
             }
             UpdateMulticastListAction::RemoveControlee => {

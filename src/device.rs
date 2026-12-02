@@ -1123,6 +1123,13 @@ mod tests {
         );
         let rsp = SessionUpdateControllerMulticastListRsp::decode_full(&packets[0]).unwrap();
         assert_eq!(rsp.status, uci::Status::Failed);
+        assert_eq!(
+            rsp.controlee_status,
+            vec![ControleeStatus {
+                mac_address: EXTRA_CONTROLEE_MAC,
+                status: MulticastUpdateStatus::ErrorSubSessionKeyNotApplicable,
+            }]
+        );
         let ntf = SessionUpdateControllerMulticastListNtf::decode_full(&packets[1]).unwrap();
         assert_eq!(
             ntf.controlee_status,
@@ -1298,6 +1305,13 @@ mod tests {
         );
         let rsp = SessionUpdateControllerMulticastListRsp::decode_full(&pkts[0]).unwrap();
         assert_eq!(rsp.status, uci::Status::Failed);
+        assert_eq!(
+            rsp.controlee_status,
+            vec![ControleeStatus {
+                mac_address: EXTRA_CONTROLEE_MAC,
+                status: MulticastUpdateStatus::ErrorSubSessionKeyNotApplicable,
+            }]
+        );
         let ntf = SessionUpdateControllerMulticastListNtf::decode_full(&pkts[1]).unwrap();
         assert_eq!(
             ntf.controlee_status,
