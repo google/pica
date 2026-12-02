@@ -17,15 +17,18 @@ use hegel::generators as gs;
 use pdl_runtime::Packet;
 use pica::MacAddress;
 use pica::packets::uci::{
-    self, AppConfigTlvType, Controlee, ControleeStatus, DeviceRole, DeviceType, MacAddressMode,
-    MultiNodeMode, MulticastUpdateStatus, SessionGetAppConfigCmd, SessionGetAppConfigRsp,
-    SessionType, SessionUpdateControllerMulticastListCmd,
-    SessionUpdateControllerMulticastListCmdPayload, SessionUpdateControllerMulticastListRsp,
-    UpdateMulticastListAction,
+    self, AppConfigTlv, AppConfigTlvType, ChannelNumber, Controlee, Controlee_V2_0_16_Byte_Version,
+    Controlee_V2_0_32_Byte_Version, ControleeStatus, DeviceRole, DeviceType, MacAddressMode,
+    MultiNodeMode, MulticastUpdateStatus, RangingRoundUsage, SessionGetAppConfigCmd,
+    SessionGetAppConfigRsp, SessionType, SessionUpdateControllerMulticastListCmd,
+    SessionUpdateControllerMulticastListCmd_2_0_16_Byte_Payload,
+    SessionUpdateControllerMulticastListCmd_2_0_32_Byte_Payload,
+    SessionUpdateControllerMulticastListCmdPayload, SessionUpdateControllerMulticastListNtf,
+    SessionUpdateControllerMulticastListRsp, StsConfig, UpdateMulticastListAction,
 };
 
 use crate::common::{FixedEstimator, PicaHarness};
-use crate::config::{SAMPLE_MEASUREMENT, twr_session_tlvs};
+use crate::config::{SAMPLE_MEASUREMENT, TwrSessionSpec, twr_session_tlvs, twr_spec_to_tlvs};
 
 fn setup_multicast_controller(session_id: u32, initial_count: usize) -> (PicaHarness, usize) {
     assert!((1..=8).contains(&initial_count));
@@ -206,4 +209,101 @@ fn multicast_remove_missing_returns_failed_with_status_list(tc: TestCase) {
             },
         ]
     );
+}
+
+#[hegel::test]
+fn multicast_subsession_key_without_provisioned_sts_reports_error_in_rsp_and_ntf(tc: TestCase) {
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let sts_config = tc.draw(gs::sampled_from(vec![
+        StsConfig::Static,
+        StsConfig::Dynamic,
+        StsConfig::DynamicForResponderSubSessionKey,
+        StsConfig::Provisioned,
+    ]));
+    let use_extended_key = tc.draw(gs::booleans());
+    let count = tc.draw(gs::integers::<u8>().min_value(1).max_value(4));
+
+    let mut harness = PicaHarness::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+    let controller = harness.add_reset_device();
+    let mut tlvs = twr_spec_to_tlvs(&TwrSessionSpec {
+        role: DeviceRole::Initiator,
+        dev_type: DeviceType::Controller,
+        mac_mode: MacAddressMode::Mode0,
+        multi_node_mode: MultiNodeMode::OneToMany,
+        ranging_round_usage: RangingRoundUsage::DsTwrDeferredMode,
+        channel: ChannelNumber::ChannelNumber9,
+        local_mac: MacAddress::Short([0x10, 0x00]),
+        dst_macs: vec![MacAddress::Short([0x20, 0x01])],
+        duration_ms: 200,
+        max_measurements: 0,
+        block_stride: 0,
+    });
+    tlvs.push(AppConfigTlv {
+        cfg_id: AppConfigTlvType::StsConfig,
+        v: vec![sts_config as u8],
+    });
+    harness.init_and_configure(
+        controller,
+        session_id,
+        SessionType::FiraRangingSession,
+        tlvs,
+    );
+
+    let addrs: Vec<[u8; 2]> = (1..=count).map(|i| [0x50, i]).collect();
+    let (action, payload) = if use_extended_key {
+        let controlees = addrs
+            .iter()
+            .enumerate()
+            .map(|(idx, &short_address)| Controlee_V2_0_32_Byte_Version {
+                short_address,
+                subsession_id: idx as u32 + 1,
+                subsession_key: [0x33; 32],
+            })
+            .collect();
+        (
+            UpdateMulticastListAction::AddControleeWithExtendedSubSessionKey,
+            SessionUpdateControllerMulticastListCmd_2_0_32_Byte_Payload { controlees }
+                .encode_to_vec()
+                .expect("encode 32B subsession payload"),
+        )
+    } else {
+        let controlees = addrs
+            .iter()
+            .enumerate()
+            .map(|(idx, &short_address)| Controlee_V2_0_16_Byte_Version {
+                short_address,
+                subsession_id: idx as u32 + 1,
+                subsession_key: [0x22; 16],
+            })
+            .collect();
+        (
+            UpdateMulticastListAction::AddControleeWithShortSubSessionKey,
+            SessionUpdateControllerMulticastListCmd_2_0_16_Byte_Payload { controlees }
+                .encode_to_vec()
+                .expect("encode 16B subsession payload"),
+        )
+    };
+
+    harness.send_control(
+        controller,
+        SessionUpdateControllerMulticastListCmd {
+            session_token: session_id,
+            action,
+            payload,
+        },
+    );
+
+    let expected: Vec<ControleeStatus> = addrs
+        .into_iter()
+        .map(|mac_address| ControleeStatus {
+            mac_address,
+            status: MulticastUpdateStatus::ErrorSubSessionKeyNotApplicable,
+        })
+        .collect();
+    let rsp = harness.pop::<SessionUpdateControllerMulticastListRsp>(controller);
+    assert_eq!(rsp.status, uci::Status::Failed);
+    assert_eq!(rsp.controlee_status, expected);
+    let ntf = harness.pop::<SessionUpdateControllerMulticastListNtf>(controller);
+    assert_eq!(ntf.session_token, session_id);
+    assert_eq!(ntf.controlee_status, expected);
 }

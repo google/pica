@@ -307,6 +307,28 @@ impl UciMonitor {
                     assert_eq!(rsp.status, Status::Ok);
                     assert_eq!(usize::from(rsp.session_count), dev.sessions.len());
                 }
+                Ok(SessionConfigPacketChild::SessionUpdateControllerMulticastListRsp(rsp)) => {
+                    match rsp.status {
+                        Status::Ok
+                        | Status::ErrorMulticastListFull
+                        | Status::Rejected
+                        | Status::ErrorSessionNotExist
+                        | Status::SyntaxError => {
+                            assert!(
+                                rsp.controlee_status.is_empty(),
+                                "multicast RSP with status {:?} must omit controlee_status",
+                                rsp.status
+                            );
+                        }
+                        Status::Failed => {
+                            assert!(
+                                !rsp.controlee_status.is_empty(),
+                                "multicast RSP with Status::Failed must include controlee_status"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
                 Ok(SessionConfigPacketChild::SessionUpdateControllerMulticastListNtf(ntf)) => {
                     assert!(
                         dev.sessions.contains_key(&ntf.session_token),
