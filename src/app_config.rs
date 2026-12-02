@@ -1057,7 +1057,15 @@ impl AppConfig {
             | uci::SessionType::FiraRangingOnlyPhase
             | uci::SessionType::FiraInBandDataPhase
             | uci::SessionType::FiraRangingWithDataPhase => {
+                let device_type_required = !matches!(
+                    self.ranging_round_usage(),
+                    Some(
+                        uci::RangingRoundUsage::OneWayRangingDlTdoa
+                            | uci::RangingRoundUsage::OwrAoaMeasurement
+                    )
+                );
                 self.device_role().is_some()
+                    && (!device_type_required || self.device_type().is_some())
                     && self.multi_node_mode().is_some()
                     && self.ranging_round_usage().is_some()
                     && self.device_mac_address().is_some()
@@ -1768,5 +1776,68 @@ mod tests {
             cfg.invalid_start_reason(),
             Some(uci::ReasonCode::ErrorInsufficientSlotsPerRr)
         );
+    }
+
+    #[test]
+    fn mandatory_parameters_require_device_type_for_fira_twr() {
+        let mut cfg = AppConfig::new(uci::SessionType::FiraRangingSession);
+        cfg.set(
+            uci::AppConfigTlvType::DeviceRole,
+            &[uci::DeviceRole::Initiator as u8],
+        )
+        .unwrap();
+        cfg.set(
+            uci::AppConfigTlvType::MultiNodeMode,
+            &[uci::MultiNodeMode::OneToOne as u8],
+        )
+        .unwrap();
+        cfg.set(
+            uci::AppConfigTlvType::ScheduleMode,
+            &[uci::ScheduleMode::TimeScheduled as u8],
+        )
+        .unwrap();
+        cfg.set(
+            uci::AppConfigTlvType::RangingRoundUsage,
+            &[uci::RangingRoundUsage::DsTwrDeferredMode as u8],
+        )
+        .unwrap();
+        cfg.set(uci::AppConfigTlvType::DeviceMacAddress, &LOCAL_SHORT_MAC)
+            .unwrap();
+        assert!(!cfg.has_mandatory_parameters());
+
+        cfg.set(
+            uci::AppConfigTlvType::DeviceType,
+            &[uci::DeviceType::Controller as u8],
+        )
+        .unwrap();
+        assert!(cfg.has_mandatory_parameters());
+    }
+
+    #[test]
+    fn mandatory_parameters_do_not_require_device_type_for_dl_tdoa() {
+        let mut cfg = AppConfig::new(uci::SessionType::FiraRangingSession);
+        cfg.set(
+            uci::AppConfigTlvType::DeviceRole,
+            &[uci::DeviceRole::DtTag as u8],
+        )
+        .unwrap();
+        cfg.set(
+            uci::AppConfigTlvType::MultiNodeMode,
+            &[uci::MultiNodeMode::OneToMany as u8],
+        )
+        .unwrap();
+        cfg.set(
+            uci::AppConfigTlvType::ScheduleMode,
+            &[uci::ScheduleMode::TimeScheduled as u8],
+        )
+        .unwrap();
+        cfg.set(
+            uci::AppConfigTlvType::RangingRoundUsage,
+            &[uci::RangingRoundUsage::OneWayRangingDlTdoa as u8],
+        )
+        .unwrap();
+        cfg.set(uci::AppConfigTlvType::DeviceMacAddress, &LOCAL_SHORT_MAC)
+            .unwrap();
+        assert!(cfg.has_mandatory_parameters());
     }
 }
