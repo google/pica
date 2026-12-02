@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod capabilities;
+pub(crate) mod capabilities;
 mod core;
 mod session_config;
 mod session_control;
