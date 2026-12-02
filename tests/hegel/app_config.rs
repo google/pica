@@ -16,8 +16,9 @@ use hegel::TestCase;
 use hegel::generators as gs;
 use pica::MacAddress;
 use pica::packets::uci::{
-    self, AppConfigTlv, AppConfigTlvType, DeviceRole, DeviceType, MacAddressMode, PsduDataRate,
-    ReasonCode, ScheduleMode, SessionGetAppConfigCmd, SessionGetAppConfigRsp,
+    self, AppConfigTlv, AppConfigTlvType, DeviceRole, DeviceType, MacAddressMode, MultiNodeMode,
+    PsduDataRate, RangingRoundUsage, ReasonCode, ScheduleMode, SessionGetAppConfigCmd,
+    SessionGetAppConfigRsp, SessionGetStateCmd, SessionGetStateRsp, SessionInitCmd, SessionInitRsp,
     SessionSetAppConfigCmd, SessionSetAppConfigRsp, SessionStartCmd, SessionStartRsp, SessionState,
     SessionStatusNtf, SessionType, ShortMacTwoWaySessionInfoNtf,
 };
@@ -369,4 +370,139 @@ fn active_reconfigure_rejects_zero_ranging_duration(tc: TestCase) {
     let report = harness.tick_until::<ShortMacTwoWaySessionInfoNtf>(handle);
     assert_eq!(report.current_ranging_interval, 200);
     harness.stop_and_deinit_session(handle, session_id);
+}
+
+#[hegel::test]
+fn missing_any_mandatory_fira_twr_tlv_stays_in_init(tc: TestCase) {
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let mask = tc.draw(gs::integers::<u8>().min_value(1).max_value(62));
+
+    let mandatory = [
+        AppConfigTlv {
+            cfg_id: AppConfigTlvType::DeviceRole,
+            v: vec![DeviceRole::Initiator as u8],
+        },
+        AppConfigTlv {
+            cfg_id: AppConfigTlvType::DeviceType,
+            v: vec![DeviceType::Controller as u8],
+        },
+        AppConfigTlv {
+            cfg_id: AppConfigTlvType::MultiNodeMode,
+            v: vec![MultiNodeMode::OneToOne as u8],
+        },
+        AppConfigTlv {
+            cfg_id: AppConfigTlvType::RangingRoundUsage,
+            v: vec![RangingRoundUsage::DsTwrDeferredMode as u8],
+        },
+        AppConfigTlv {
+            cfg_id: AppConfigTlvType::DeviceMacAddress,
+            v: vec![0x10, 0x01],
+        },
+        AppConfigTlv {
+            cfg_id: AppConfigTlvType::ScheduleMode,
+            v: vec![ScheduleMode::TimeScheduled as u8],
+        },
+    ];
+    let subset: Vec<AppConfigTlv> = mandatory
+        .iter()
+        .enumerate()
+        .filter(|&(bit, _)| (mask & (1u8 << bit)) != 0)
+        .map(|(_, tlv)| tlv.clone())
+        .collect();
+
+    let mut harness = PicaHarness::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+    let handle = harness.add_reset_device();
+    harness.send_control(
+        handle,
+        SessionInitCmd {
+            session_id,
+            session_type: SessionType::FiraRangingSession,
+        },
+    );
+    assert_eq!(
+        harness.pop::<SessionInitRsp>(handle).status,
+        uci::Status::Ok
+    );
+    assert_eq!(
+        harness.pop::<SessionStatusNtf>(handle).session_state,
+        SessionState::SessionStateInit
+    );
+
+    harness.send_control(
+        handle,
+        SessionSetAppConfigCmd {
+            session_token: session_id,
+            tlvs: subset,
+        },
+    );
+    assert_eq!(
+        harness.pop::<SessionSetAppConfigRsp>(handle).status,
+        uci::Status::Rejected
+    );
+
+    harness.send_control(
+        handle,
+        SessionGetStateCmd {
+            session_token: session_id,
+        },
+    );
+    assert_eq!(
+        harness.pop::<SessionGetStateRsp>(handle).session_state,
+        SessionState::SessionStateInit
+    );
+
+    harness.send_control(
+        handle,
+        SessionSetAppConfigCmd {
+            session_token: session_id,
+            tlvs: mandatory.to_vec(),
+        },
+    );
+    assert_eq!(
+        harness.pop::<SessionSetAppConfigRsp>(handle).status,
+        uci::Status::Ok
+    );
+    assert_eq!(
+        harness.pop::<SessionStatusNtf>(handle).session_state,
+        SessionState::SessionStateIdle
+    );
+}
+
+#[hegel::test]
+fn dl_tdoa_config_succeeds_without_device_type(tc: TestCase) {
+    let session_id = tc.draw(gs::integers::<u32>().min_value(1));
+    let role = tc.draw(gs::sampled_from(vec![
+        DeviceRole::DtAnchor,
+        DeviceRole::DtTag,
+    ]));
+
+    let mut harness = PicaHarness::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+    let handle = harness.add_reset_device();
+    harness.init_and_configure(
+        handle,
+        session_id,
+        SessionType::FiraRangingSession,
+        vec![
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::DeviceRole,
+                v: vec![role as u8],
+            },
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::MultiNodeMode,
+                v: vec![MultiNodeMode::OneToMany as u8],
+            },
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::RangingRoundUsage,
+                v: vec![RangingRoundUsage::OneWayRangingDlTdoa as u8],
+            },
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::DeviceMacAddress,
+                v: vec![0x20, 0x01],
+            },
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::ScheduleMode,
+                v: vec![ScheduleMode::TimeScheduled as u8],
+            },
+        ],
+    );
 }
