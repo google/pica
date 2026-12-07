@@ -16,11 +16,12 @@ use hegel::TestCase;
 use hegel::generators as gs;
 use pdl_runtime::Packet;
 use pica::packets::uci::{
-    self, ConfigParameter, ConfigParameterId, CoreDeviceResetCmd, CoreDeviceResetRsp,
-    CoreDeviceStatusNtf, CoreGetDeviceInfoCmd, CoreGetDeviceInfoRsp, CoreSetConfigCmd,
+    self, COMMON_HEADER_SIZE, CommonPacketHeader, ConfigParameter, ConfigParameterId,
+    CoreDeviceResetCmd, CoreDeviceResetRsp, CoreDeviceStatusNtf, CoreGetDeviceInfoCmd,
+    CoreGetDeviceInfoRsp, CoreQueryTimeStampCmd, CoreQueryTimeStampRsp, CoreSetConfigCmd,
     CoreSetConfigRsp, DeviceRole, DeviceState, DeviceType, HEADER_SIZE, MacAddressMode,
-    ResetConfig, SessionInitCmd, SessionInitRsp, SessionSetAppConfigCmd, SessionSetAppConfigRsp,
-    SessionState, SessionStatusNtf, SessionType,
+    MessageType, ResetConfig, SessionInitCmd, SessionInitRsp, SessionSetAppConfigCmd,
+    SessionSetAppConfigRsp, SessionState, SessionStatusNtf, SessionType,
 };
 use pica::{Handle, MacAddress};
 
@@ -247,4 +248,136 @@ fn interleaved_non_command_frame_preserves_segmented_command(tc: TestCase) {
     assert_eq!(rsp.status, uci::Status::Ok);
     let ntf = harness.pop::<SessionStatusNtf>(handle);
     assert_eq!(ntf.session_state, SessionState::SessionStateIdle);
+}
+
+#[hegel::test]
+fn unknown_gid_command_returns_matching_unknown_gid_response(tc: TestCase) {
+    let gid = tc.draw(gs::integers::<u8>().min_value(4).max_value(8));
+    let oid = tc.draw(gs::integers::<u8>().max_value(63));
+    let payload = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(16));
+
+    let mut harness = PicaHarness::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+    let handle = harness.add_reset_device();
+
+    let mut frame = Vec::with_capacity(HEADER_SIZE + payload.len());
+    frame.push((u8::from(MessageType::Command) << 5) | gid);
+    frame.push(oid);
+    frame.push(0);
+    frame.push(payload.len() as u8);
+    frame.extend_from_slice(&payload);
+    harness.pica.handle_packet(handle, &frame, harness.now);
+
+    let (_, rsp) = harness
+        .pica
+        .drain_packets()
+        .next()
+        .expect("expected UnknownGid response");
+    assert_eq!(
+        rsp,
+        vec![
+            (u8::from(MessageType::Response) << 5) | gid,
+            oid,
+            0,
+            1,
+            u8::from(uci::Status::UnknownGid),
+        ]
+    );
+}
+
+#[hegel::test]
+fn unknown_core_oid_returns_matching_unknown_oid_response(tc: TestCase) {
+    let oid = tc.draw(gs::integers::<u8>().min_value(9).max_value(63));
+    let payload = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(16));
+
+    let mut harness = PicaHarness::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+    let handle = harness.add_reset_device();
+
+    let mut frame = Vec::with_capacity(HEADER_SIZE + payload.len());
+    frame.push(u8::from(MessageType::Command) << 5);
+    frame.push(oid);
+    frame.push(0);
+    frame.push(payload.len() as u8);
+    frame.extend_from_slice(&payload);
+    harness.pica.handle_packet(handle, &frame, harness.now);
+
+    let (_, rsp) = harness
+        .pica
+        .drain_packets()
+        .next()
+        .expect("expected UnknownOid response");
+    assert_eq!(
+        rsp,
+        vec![
+            u8::from(MessageType::Response) << 5,
+            oid,
+            0,
+            1,
+            u8::from(uci::Status::UnknownOid),
+        ]
+    );
+}
+
+#[hegel::test]
+fn arbitrary_wire_frames_never_panic_or_wedge_device(tc: TestCase) {
+    let frame_count = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+    let mut harness = PicaHarness::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+    let handle = harness.add_reset_device();
+
+    let mut pending_cmd_key: Option<(u8, u8)> = None;
+    for _ in 0..frame_count {
+        let mt = tc.draw(gs::integers::<u8>().max_value(7));
+        let pbf = tc.draw(gs::integers::<u8>().max_value(1));
+        let gid = tc.draw(gs::integers::<u8>().max_value(15));
+        let oid = tc.draw(gs::integers::<u8>().max_value(63));
+        let payload = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(32));
+        if mt == u8::from(MessageType::Command) {
+            pending_cmd_key = (pbf == 1).then_some((gid, oid));
+        }
+
+        let mut frame = Vec::with_capacity(HEADER_SIZE + payload.len());
+        frame.push((mt << 5) | (pbf << 4) | gid);
+        frame.push(oid);
+        if mt == u8::from(MessageType::Data) {
+            let [len_lo, len_hi] = (payload.len() as u16).to_le_bytes();
+            frame.push(len_lo);
+            frame.push(len_hi);
+        } else {
+            frame.push(0);
+            frame.push(payload.len() as u8);
+        }
+        frame.extend_from_slice(&payload);
+        harness.pica.handle_packet(handle, &frame, harness.now);
+
+        for (_, out) in harness.pica.drain_packets() {
+            let &[_, _, len_lo, len_hi] = out
+                .first_chunk::<HEADER_SIZE>()
+                .expect("outbound packet shorter than UCI header");
+            let hdr = CommonPacketHeader::decode_full(
+                out.get(..COMMON_HEADER_SIZE).expect("common header"),
+            )
+            .expect("valid outbound common header");
+            let expected_len = if hdr.mt == MessageType::Data {
+                usize::from(u16::from_le_bytes([len_lo, len_hi]))
+            } else {
+                usize::from(len_hi)
+            };
+            assert_eq!(out.len() - HEADER_SIZE, expected_len);
+        }
+    }
+
+    // Use a recovery command whose (GID, OID) differs from any pending PBF=1 command
+    // fragment so it cleanly discards the stale partial buffer.
+    if pending_cmd_key == Some((0, 2)) {
+        harness.send_control(handle, CoreQueryTimeStampCmd {});
+        assert_eq!(
+            harness.pop::<CoreQueryTimeStampRsp>(handle).status,
+            uci::Status::Ok
+        );
+    } else {
+        harness.send_control(handle, CoreGetDeviceInfoCmd {});
+        assert_eq!(
+            harness.pop::<CoreGetDeviceInfoRsp>(handle).status,
+            uci::Status::Ok
+        );
+    }
 }
