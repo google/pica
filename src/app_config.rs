@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::RangeInclusive};
 
 use bytes::Bytes;
 use pdl_runtime::Packet;
@@ -60,9 +60,16 @@ const DEFAULT_RSSI_REPORTING: uci::RssiReporting = uci::RssiReporting::Disable;
 const DEFAULT_DATA_REPETITION_COUNT: u8 = 0;
 const DEFAULT_BLOCK_STRIDE_LENGTH: u8 = 0;
 const DEFAULT_AOA_RESULT_REQ: uci::AoaResultReq = uci::AoaResultReq::AoaEnabled;
-const DEFAULT_AOA_BOUND_CONFIG: [u8; 8] = [0x00, 0xa6, 0x00, 0x5a, 0x00, 0xd3, 0x00, 0x2d];
 const Q9_7_AZIMUTH_MAX: i16 = 180 * 128;
 const Q9_7_ELEVATION_MAX: i16 = 90 * 128;
+
+const DEFAULT_AOA_BOUNDS: AoaBounds = AoaBounds {
+    min_azimuth: -Q9_7_AZIMUTH_MAX,
+    max_azimuth: Q9_7_AZIMUTH_MAX,
+    min_elevation: -Q9_7_ELEVATION_MAX,
+    max_elevation: Q9_7_ELEVATION_MAX,
+};
+const DEFAULT_AOA_BOUND_CONFIG: [u8; 8] = DEFAULT_AOA_BOUNDS.to_le_bytes();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AoaBounds {
@@ -72,7 +79,53 @@ struct AoaBounds {
     max_elevation: i16,
 }
 
+impl TryFrom<[u8; 8]> for AoaBounds {
+    type Error = ();
+
+    fn try_from(
+        [
+            min_az_lo,
+            min_az_hi,
+            max_az_lo,
+            max_az_hi,
+            min_el_lo,
+            min_el_hi,
+            max_el_lo,
+            max_el_hi,
+        ]: [u8; 8],
+    ) -> Result<Self, Self::Error> {
+        let bounds = Self {
+            min_azimuth: i16::from_le_bytes([min_az_lo, min_az_hi]),
+            max_azimuth: i16::from_le_bytes([max_az_lo, max_az_hi]),
+            min_elevation: i16::from_le_bytes([min_el_lo, min_el_hi]),
+            max_elevation: i16::from_le_bytes([max_el_lo, max_el_hi]),
+        };
+        let az_range = -Q9_7_AZIMUTH_MAX..=Q9_7_AZIMUTH_MAX;
+        let el_range = -Q9_7_ELEVATION_MAX..=Q9_7_ELEVATION_MAX;
+        let az_valid = az_range.contains(&bounds.min_azimuth)
+            && az_range.contains(&bounds.max_azimuth)
+            && bounds.min_azimuth <= bounds.max_azimuth;
+        let el_valid = el_range.contains(&bounds.min_elevation)
+            && el_range.contains(&bounds.max_elevation)
+            && bounds.min_elevation <= bounds.max_elevation;
+        if !az_valid || !el_valid {
+            return Err(());
+        }
+        Ok(bounds)
+    }
+}
+
 impl AoaBounds {
+    const fn to_le_bytes(self) -> [u8; 8] {
+        let [min_az_lo, min_az_hi] = self.min_azimuth.to_le_bytes();
+        let [max_az_lo, max_az_hi] = self.max_azimuth.to_le_bytes();
+        let [min_el_lo, min_el_hi] = self.min_elevation.to_le_bytes();
+        let [max_el_lo, max_el_hi] = self.max_elevation.to_le_bytes();
+        [
+            min_az_lo, min_az_hi, max_az_lo, max_az_hi, min_el_lo, min_el_hi, max_el_lo, max_el_hi,
+        ]
+    }
+
     fn contains(&self, azimuth: i16, elevation: i16, req: uci::AoaResultReq) -> bool {
         match req {
             uci::AoaResultReq::AoaDisabled => false,
@@ -120,6 +173,85 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    fn try_parse_bytes(
+        id: uci::AppConfigTlvType,
+        value: &[u8],
+        expected: usize,
+    ) -> Result<Bytes, AppConfigError> {
+        if value.len() != expected {
+            return Err(AppConfigError::InvalidLength {
+                id,
+                expected,
+                actual: value.len(),
+            });
+        }
+        Ok(Bytes::copy_from_slice(value))
+    }
+
+    fn try_parse_u8(id: uci::AppConfigTlvType, value: &[u8]) -> Result<u8, AppConfigError> {
+        let &[byte] = value else {
+            return Err(AppConfigError::InvalidLength {
+                id,
+                expected: 1,
+                actual: value.len(),
+            });
+        };
+        Ok(byte)
+    }
+
+    fn try_parse_enum<T: TryFrom<u8, Error = u8>>(
+        id: uci::AppConfigTlvType,
+        value: &[u8],
+    ) -> Result<Bytes, AppConfigError> {
+        let byte = Self::try_parse_u8(id, value)?;
+        T::try_from(byte).map_err(|value| AppConfigError::InvalidEnumValue { id, value })?;
+        Ok(Bytes::copy_from_slice(value))
+    }
+
+    fn try_parse_bool(id: uci::AppConfigTlvType, value: &[u8]) -> Result<Bytes, AppConfigError> {
+        match Self::try_parse_u8(id, value)? {
+            0 | 1 => Ok(Bytes::copy_from_slice(value)),
+            byte => Err(AppConfigError::InvalidEnumValue { id, value: byte }),
+        }
+    }
+
+    fn try_parse_u8_range(
+        id: uci::AppConfigTlvType,
+        value: &[u8],
+        range: RangeInclusive<u8>,
+    ) -> Result<Bytes, AppConfigError> {
+        let byte = Self::try_parse_u8(id, value)?;
+        if !range.contains(&byte) {
+            return Err(AppConfigError::OutOfRange { id });
+        }
+        Ok(Bytes::copy_from_slice(value))
+    }
+
+    fn try_parse_u16(id: uci::AppConfigTlvType, value: &[u8]) -> Result<Bytes, AppConfigError> {
+        Self::try_parse_bytes(id, value, size_of::<u16>())
+    }
+
+    fn try_parse_u32(id: uci::AppConfigTlvType, value: &[u8]) -> Result<Bytes, AppConfigError> {
+        Self::try_parse_bytes(id, value, size_of::<u32>())
+    }
+
+    fn try_parse_u64(id: uci::AppConfigTlvType, value: &[u8]) -> Result<Bytes, AppConfigError> {
+        Self::try_parse_bytes(id, value, size_of::<u64>())
+    }
+
+    fn try_parse_aoa_bound_config(
+        id: uci::AppConfigTlvType,
+        value: &[u8],
+    ) -> Result<Bytes, AppConfigError> {
+        let bytes = <[u8; 8]>::try_from(value).map_err(|_| AppConfigError::InvalidLength {
+            id,
+            expected: 8,
+            actual: value.len(),
+        })?;
+        AoaBounds::try_from(bytes).map_err(|()| AppConfigError::OutOfRange { id })?;
+        Ok(Bytes::copy_from_slice(value))
+    }
+
     pub fn new(session_type: uci::SessionType) -> Self {
         let mut tlvs = HashMap::from([
             (
@@ -430,77 +562,10 @@ impl AppConfig {
             _ => {}
         }
 
-        fn try_parse_array<const N: usize>(
-            id: uci::AppConfigTlvType,
-            value: &[u8],
-        ) -> Result<Bytes, AppConfigError> {
-            <[u8; N]>::try_from(value).map_err(|_| AppConfigError::InvalidLength {
-                id,
-                expected: N,
-                actual: value.len(),
-            })?;
-            Ok(Bytes::copy_from_slice(value))
-        }
-
-        fn try_parse_u8(id: uci::AppConfigTlvType, value: &[u8]) -> Result<u8, AppConfigError> {
-            let &[byte] = value else {
-                return Err(AppConfigError::InvalidLength {
-                    id,
-                    expected: 1,
-                    actual: value.len(),
-                });
-            };
-            Ok(byte)
-        }
-
-        fn try_parse_enum<T: TryFrom<u8, Error = u8>>(
-            id: uci::AppConfigTlvType,
-            value: &[u8],
-        ) -> Result<Bytes, AppConfigError> {
-            let byte = try_parse_u8(id, value)?;
-            T::try_from(byte).map_err(|value| AppConfigError::InvalidEnumValue { id, value })?;
-            Ok(Bytes::copy_from_slice(value))
-        }
-
-        fn try_parse_bool(
-            id: uci::AppConfigTlvType,
-            value: &[u8],
-        ) -> Result<Bytes, AppConfigError> {
-            match try_parse_u8(id, value)? {
-                0 | 1 => Ok(Bytes::copy_from_slice(value)),
-                byte => Err(AppConfigError::InvalidEnumValue { id, value: byte }),
-            }
-        }
-
-        fn try_parse_u8_range(
-            id: uci::AppConfigTlvType,
-            value: &[u8],
-            min: u8,
-            max: u8,
-        ) -> Result<Bytes, AppConfigError> {
-            let byte = try_parse_u8(id, value)?;
-            if !(min..=max).contains(&byte) {
-                return Err(AppConfigError::OutOfRange { id });
-            }
-            Ok(Bytes::copy_from_slice(value))
-        }
-
-        fn try_parse_u16(id: uci::AppConfigTlvType, value: &[u8]) -> Result<Bytes, AppConfigError> {
-            try_parse_array::<2>(id, value)
-        }
-
-        fn try_parse_u32(id: uci::AppConfigTlvType, value: &[u8]) -> Result<Bytes, AppConfigError> {
-            try_parse_array::<4>(id, value)
-        }
-
-        fn try_parse_u64(id: uci::AppConfigTlvType, value: &[u8]) -> Result<Bytes, AppConfigError> {
-            try_parse_array::<8>(id, value)
-        }
-
         match id {
-            uci::AppConfigTlvType::DeviceType => try_parse_enum::<uci::DeviceType>(id, value),
+            uci::AppConfigTlvType::DeviceType => Self::try_parse_enum::<uci::DeviceType>(id, value),
             uci::AppConfigTlvType::RangingRoundUsage => {
-                let byte = try_parse_u8(id, value)?;
+                let byte = Self::try_parse_u8(id, value)?;
                 let usage = uci::RangingRoundUsage::try_from(byte)
                     .map_err(|value| AppConfigError::InvalidEnumValue { id, value })?;
                 if !crate::device::capabilities::DEFAULT_CAPS_INFO
@@ -511,17 +576,21 @@ impl AppConfig {
                 }
                 Ok(Bytes::copy_from_slice(value))
             }
-            uci::AppConfigTlvType::StsConfig => try_parse_enum::<uci::StsConfig>(id, value),
-            uci::AppConfigTlvType::MultiNodeMode => try_parse_enum::<uci::MultiNodeMode>(id, value),
-            uci::AppConfigTlvType::ChannelNumber => try_parse_enum::<uci::ChannelNumber>(id, value),
+            uci::AppConfigTlvType::StsConfig => Self::try_parse_enum::<uci::StsConfig>(id, value),
+            uci::AppConfigTlvType::MultiNodeMode => {
+                Self::try_parse_enum::<uci::MultiNodeMode>(id, value)
+            }
+            uci::AppConfigTlvType::ChannelNumber => {
+                Self::try_parse_enum::<uci::ChannelNumber>(id, value)
+            }
             uci::AppConfigTlvType::DlTdoaRangingMethod => {
-                try_parse_enum::<uci::DlTdoaRangingMethod>(id, value)
+                Self::try_parse_enum::<uci::DlTdoaRangingMethod>(id, value)
             }
             uci::AppConfigTlvType::DlTdoaAnchorCfo => {
-                try_parse_enum::<uci::DlTdoaAnchorCfo>(id, value)
+                Self::try_parse_enum::<uci::DlTdoaAnchorCfo>(id, value)
             }
             uci::AppConfigTlvType::DlTdoaTxTimestampConf => {
-                let byte = try_parse_u8(id, value)?;
+                let byte = Self::try_parse_u8(id, value)?;
                 uci::DlTdoaTxTimestampConf::decode_full(value)
                     .map(|_| Bytes::copy_from_slice(value))
                     .map_err(|_| AppConfigError::InvalidEnumValue { id, value: byte })
@@ -547,21 +616,21 @@ impl AppConfig {
             | uci::AppConfigTlvType::ApplicationDataEndpoint
             | uci::AppConfigTlvType::CccPulseshapeCombo
             | uci::AppConfigTlvType::DlTdoaBlockSkipping
-            | uci::AppConfigTlvType::DlTdoaHopCount => try_parse_array::<1>(id, value),
-            uci::AppConfigTlvType::KeyRotationRate => try_parse_u8_range(id, value, 0, 15),
-            uci::AppConfigTlvType::SessionPriority => try_parse_u8_range(id, value, 1, 100),
+            | uci::AppConfigTlvType::DlTdoaHopCount => Self::try_parse_bytes(id, value, 1),
+            uci::AppConfigTlvType::KeyRotationRate => Self::try_parse_u8_range(id, value, 0..=15),
+            uci::AppConfigTlvType::SessionPriority => Self::try_parse_u8_range(id, value, 1..=100),
             uci::AppConfigTlvType::InBandTerminationAttemptCount => {
-                try_parse_u8_range(id, value, 0, 0x0A)
+                Self::try_parse_u8_range(id, value, 0..=0x0A)
             }
-            uci::AppConfigTlvType::MinFramesPerRr => try_parse_u8_range(id, value, 1, 15),
+            uci::AppConfigTlvType::MinFramesPerRr => Self::try_parse_u8_range(id, value, 1..=15),
             uci::AppConfigTlvType::DlTdoaTxActiveRangingRounds
             | uci::AppConfigTlvType::DlTdoaTimeReferenceAnchor
-            | uci::AppConfigTlvType::DlTdoaResponderTof => try_parse_bool(id, value),
+            | uci::AppConfigTlvType::DlTdoaResponderTof => Self::try_parse_bool(id, value),
             uci::AppConfigTlvType::HoppingMode => match self.session_type {
                 uci::SessionType::Ccc | uci::SessionType::Aliro => {
-                    try_parse_enum::<uci::CccHoppingMode>(id, value)
+                    Self::try_parse_enum::<uci::CccHoppingMode>(id, value)
                 }
-                _ => try_parse_enum::<uci::HoppingMode>(id, value),
+                _ => Self::try_parse_enum::<uci::HoppingMode>(id, value),
             },
             uci::AppConfigTlvType::DeviceMacAddress | uci::AppConfigTlvType::DstMacAddress => {
                 let mac_size = self.mac_address_size().ok_or_else(|| {
@@ -572,14 +641,7 @@ impl AppConfig {
                 } else {
                     mac_size
                 };
-                if value.len() != expected {
-                    return Err(AppConfigError::InvalidLength {
-                        id,
-                        expected,
-                        actual: value.len(),
-                    });
-                }
-                Ok(Bytes::copy_from_slice(value))
+                Self::try_parse_bytes(id, value, expected)
             }
             uci::AppConfigTlvType::SlotDuration
             | uci::AppConfigTlvType::NearProximityConfig
@@ -589,60 +651,53 @@ impl AppConfig {
             | uci::AppConfigTlvType::MaxNumberOfMeasurements
             | uci::AppConfigTlvType::MtuSize
             | uci::AppConfigTlvType::CccUwbConfigId
-            | uci::AppConfigTlvType::CccUrskTtl => try_parse_u16(id, value),
+            | uci::AppConfigTlvType::CccUrskTtl => Self::try_parse_u16(id, value),
             uci::AppConfigTlvType::RangingDuration
             | uci::AppConfigTlvType::StsIndex
-            | uci::AppConfigTlvType::SubSessionId => try_parse_u32(id, value),
-            uci::AppConfigTlvType::MacFcsType => try_parse_enum::<uci::MacFcsType>(id, value),
-            uci::AppConfigTlvType::AoaResultReq => try_parse_enum::<uci::AoaResultReq>(id, value),
+            | uci::AppConfigTlvType::SubSessionId => Self::try_parse_u32(id, value),
+            uci::AppConfigTlvType::MacFcsType => Self::try_parse_enum::<uci::MacFcsType>(id, value),
+            uci::AppConfigTlvType::AoaResultReq => {
+                Self::try_parse_enum::<uci::AoaResultReq>(id, value)
+            }
             uci::AppConfigTlvType::SessionInfoNtfConfig => {
-                try_parse_enum::<uci::SessionInfoNtfConfig>(id, value)
+                Self::try_parse_enum::<uci::SessionInfoNtfConfig>(id, value)
             }
-            uci::AppConfigTlvType::DeviceRole => try_parse_enum::<uci::DeviceRole>(id, value),
-            uci::AppConfigTlvType::RframeConfig => try_parse_enum::<uci::RframeConfig>(id, value),
-            uci::AppConfigTlvType::RssiReporting => try_parse_enum::<uci::RssiReporting>(id, value),
-            uci::AppConfigTlvType::PsduDataRate => try_parse_enum::<uci::PsduDataRate>(id, value),
+            uci::AppConfigTlvType::DeviceRole => Self::try_parse_enum::<uci::DeviceRole>(id, value),
+            uci::AppConfigTlvType::RframeConfig => {
+                Self::try_parse_enum::<uci::RframeConfig>(id, value)
+            }
+            uci::AppConfigTlvType::RssiReporting => {
+                Self::try_parse_enum::<uci::RssiReporting>(id, value)
+            }
+            uci::AppConfigTlvType::PsduDataRate => {
+                Self::try_parse_enum::<uci::PsduDataRate>(id, value)
+            }
             uci::AppConfigTlvType::PreambleDuration => {
-                try_parse_enum::<uci::PreambleDuration>(id, value)
+                Self::try_parse_enum::<uci::PreambleDuration>(id, value)
             }
-            uci::AppConfigTlvType::LinkLayerMode => try_parse_enum::<uci::LinkLayerMode>(id, value),
+            uci::AppConfigTlvType::LinkLayerMode => {
+                Self::try_parse_enum::<uci::LinkLayerMode>(id, value)
+            }
             uci::AppConfigTlvType::RangingTimeStruct => {
-                try_parse_enum::<uci::RangingTimeStruct>(id, value)
+                Self::try_parse_enum::<uci::RangingTimeStruct>(id, value)
             }
-            uci::AppConfigTlvType::AoaBoundConfig => {
-                let [a0, a1, a2, a3, e0, e1, e2, e3] =
-                    <[u8; 8]>::try_from(value).map_err(|_| AppConfigError::InvalidLength {
-                        id,
-                        expected: 8,
-                        actual: value.len(),
-                    })?;
-                let min_az = i16::from_le_bytes([a0, a1]);
-                let max_az = i16::from_le_bytes([a2, a3]);
-                let min_el = i16::from_le_bytes([e0, e1]);
-                let max_el = i16::from_le_bytes([e2, e3]);
-                if !(-Q9_7_AZIMUTH_MAX..=Q9_7_AZIMUTH_MAX).contains(&min_az)
-                    || !(-Q9_7_AZIMUTH_MAX..=Q9_7_AZIMUTH_MAX).contains(&max_az)
-                    || min_az > max_az
-                    || !(-Q9_7_ELEVATION_MAX..=Q9_7_ELEVATION_MAX).contains(&min_el)
-                    || !(-Q9_7_ELEVATION_MAX..=Q9_7_ELEVATION_MAX).contains(&max_el)
-                    || min_el > max_el
-                {
-                    return Err(AppConfigError::OutOfRange { id });
-                }
-                Ok(Bytes::copy_from_slice(value))
-            }
-            uci::AppConfigTlvType::ResponderSlotIndex => match try_parse_u8(id, value)? {
+            uci::AppConfigTlvType::AoaBoundConfig => Self::try_parse_aoa_bound_config(id, value),
+            uci::AppConfigTlvType::ResponderSlotIndex => match Self::try_parse_u8(id, value)? {
                 0 => Err(AppConfigError::InvalidEnumValue { id, value: 0 }),
                 _ => Ok(Bytes::copy_from_slice(value)),
             },
-            uci::AppConfigTlvType::PrfMode => try_parse_enum::<uci::PrfMode>(id, value),
+            uci::AppConfigTlvType::PrfMode => Self::try_parse_enum::<uci::PrfMode>(id, value),
             uci::AppConfigTlvType::CapSizeRange | uci::AppConfigTlvType::CccRangingProtocolVer => {
-                try_parse_array::<2>(id, value)
+                Self::try_parse_bytes(id, value, 2)
             }
-            uci::AppConfigTlvType::ScheduleMode => try_parse_enum::<uci::ScheduleMode>(id, value),
-            uci::AppConfigTlvType::KeyRotation => try_parse_enum::<uci::KeyRotation>(id, value),
+            uci::AppConfigTlvType::ScheduleMode => {
+                Self::try_parse_enum::<uci::ScheduleMode>(id, value)
+            }
+            uci::AppConfigTlvType::KeyRotation => {
+                Self::try_parse_enum::<uci::KeyRotation>(id, value)
+            }
             uci::AppConfigTlvType::MacAddressMode => {
-                let mode = try_parse_enum::<uci::MacAddressMode>(id, value)?;
+                let mode = Self::try_parse_enum::<uci::MacAddressMode>(id, value)?;
                 if value == [uci::MacAddressMode::Mode1 as u8] {
                     return Err(AppConfigError::UnsupportedMacAddressMode(
                         uci::MacAddressMode::Mode1,
@@ -650,7 +705,7 @@ impl AppConfig {
                 }
                 Ok(mode)
             }
-            uci::AppConfigTlvType::StaticStsIv => try_parse_array::<6>(id, value),
+            uci::AppConfigTlvType::StaticStsIv => Self::try_parse_bytes(id, value, 6),
             uci::AppConfigTlvType::UwbInitiationTime => {
                 // Implement backward compatibility for UCI 1.0
                 // where the value is 4 bytes instead of 8.
@@ -658,15 +713,15 @@ impl AppConfig {
                     let v = u64::from(u32::from_le_bytes(bytes));
                     Ok(Bytes::copy_from_slice(&v.to_le_bytes()))
                 } else {
-                    try_parse_u64(id, value)
+                    Self::try_parse_u64(id, value)
                 }
             }
             uci::AppConfigTlvType::BprfPhrDataRate => {
-                try_parse_enum::<uci::BprfPhrDataRate>(id, value)
+                Self::try_parse_enum::<uci::BprfPhrDataRate>(id, value)
             }
-            uci::AppConfigTlvType::StsLength => try_parse_enum::<uci::StsLength>(id, value),
+            uci::AppConfigTlvType::StsLength => Self::try_parse_enum::<uci::StsLength>(id, value),
             uci::AppConfigTlvType::SuspendRangingRounds => {
-                try_parse_enum::<uci::SuspendRangingRounds>(id, value)
+                Self::try_parse_enum::<uci::SuspendRangingRounds>(id, value)
             }
             uci::AppConfigTlvType::SessionKey | uci::AppConfigTlvType::SubSessionKey => {
                 if value.len() != 16 && value.len() != 32 {
@@ -678,9 +733,9 @@ impl AppConfig {
                 Ok(Bytes::copy_from_slice(value))
             }
             uci::AppConfigTlvType::SessionDataTransferStatusNtfConfig => {
-                try_parse_enum::<uci::SessionDataTransferStatusNtfConfig>(id, value)
+                Self::try_parse_enum::<uci::SessionDataTransferStatusNtfConfig>(id, value)
             }
-            uci::AppConfigTlvType::SessionTimeBase => try_parse_array::<9>(id, value),
+            uci::AppConfigTlvType::SessionTimeBase => Self::try_parse_bytes(id, value, 9),
             uci::AppConfigTlvType::CccHopModeKey => {
                 if value.len() != 4 && value.len() != 16 {
                     return Err(AppConfigError::InvalidCccHopModeKeyLength {
@@ -689,7 +744,7 @@ impl AppConfig {
                 }
                 Ok(Bytes::copy_from_slice(value))
             }
-            uci::AppConfigTlvType::CccUwbTime0 => try_parse_u64(id, value),
+            uci::AppConfigTlvType::CccUwbTime0 => Self::try_parse_u64(id, value),
             _ => Err(AppConfigError::UnsupportedParameter(id)),
         }
     }
@@ -934,25 +989,10 @@ impl AppConfig {
     }
 
     fn aoa_bound_config(&self) -> AoaBounds {
-        let [
-            min_az_lo,
-            min_az_hi,
-            max_az_lo,
-            max_az_hi,
-            min_el_lo,
-            min_el_hi,
-            max_el_lo,
-            max_el_hi,
-        ] = self
-            .get(uci::AppConfigTlvType::AoaBoundConfig)
+        self.get(uci::AppConfigTlvType::AoaBoundConfig)
             .and_then(|v| v.first_chunk::<8>().copied())
-            .unwrap_or(DEFAULT_AOA_BOUND_CONFIG);
-        AoaBounds {
-            min_azimuth: i16::from_le_bytes([min_az_lo, min_az_hi]),
-            max_azimuth: i16::from_le_bytes([max_az_lo, max_az_hi]),
-            min_elevation: i16::from_le_bytes([min_el_lo, min_el_hi]),
-            max_elevation: i16::from_le_bytes([max_el_lo, max_el_hi]),
-        }
+            .and_then(|bytes| AoaBounds::try_from(bytes).ok())
+            .unwrap_or(DEFAULT_AOA_BOUNDS)
     }
 
     pub fn is_within_bounds(&self, distance: u16, azimuth: i16, elevation: i16) -> bool {
