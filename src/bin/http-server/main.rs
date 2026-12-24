@@ -332,6 +332,37 @@ impl Context {
             .body(body.into())
             .expect("failed to build HTTP response")
     }
+
+    async fn route_http_request(
+        &self,
+        path_segments: &[&str],
+        body: &[u8],
+        cmd_tx: mpsc::UnboundedSender<AnchorCommand>,
+    ) -> Result<Response<Body>, String> {
+        Ok(match path_segments {
+            ["events"] => self.http_events(),
+            ["init-uci-device", handle] | ["set-position", handle] => {
+                self.http_set_position(parse_handle(handle)?, parse_position(body)?)
+            }
+            ["create-anchor", mac_address] => {
+                self.http_create_anchor(
+                    parse_mac_address(mac_address)?,
+                    parse_position(body)?,
+                    cmd_tx,
+                )
+                .await
+            }
+            ["destroy-anchor", handle] => {
+                self.http_destroy_anchor(parse_handle(handle)?, cmd_tx)
+                    .await
+            }
+            ["get-state"] => self.http_get_state(),
+            _ => Response::builder()
+                .status(HttpStatusCode::NOT_FOUND)
+                .body(Body::empty())
+                .expect("failed to build HTTP response"),
+        })
+    }
 }
 
 impl pica::RangingEstimator for Context {
@@ -428,48 +459,10 @@ async fn http_request(
         .trim_start_matches('/')
         .split('/')
         .collect::<Vec<_>>();
-    let response = match path_segments.as_slice() {
-        ["events"] => context.http_events(),
-        ["init-uci-device", handle] | ["set-position", handle] => {
-            let handle = match parse_handle(handle) {
-                Ok(handle) => handle,
-                Err(reason) => return Ok(not_acceptable(reason)),
-            };
-            let position = match parse_position(&body) {
-                Ok(position) => position,
-                Err(reason) => return Ok(not_acceptable(reason)),
-            };
-            context.http_set_position(handle, position)
-        }
-        ["create-anchor", mac_address] => {
-            let mac_address = match parse_mac_address(mac_address) {
-                Ok(mac_address) => mac_address,
-                Err(reason) => return Ok(not_acceptable(reason)),
-            };
-            let position = match parse_position(&body) {
-                Ok(position) => position,
-                Err(reason) => return Ok(not_acceptable(reason)),
-            };
-            context
-                .http_create_anchor(mac_address, position, cmd_tx)
-                .await
-        }
-        ["destroy-anchor", handle] => {
-            let handle = match parse_handle(handle) {
-                Ok(handle) => handle,
-                Err(reason) => return Ok(not_acceptable(reason)),
-            };
-            context.http_destroy_anchor(handle, cmd_tx).await
-        }
-        ["get-state"] => context.http_get_state(),
-
-        _ => Response::builder()
-            .status(HttpStatusCode::NOT_FOUND)
-            .body(Body::empty())
-            .expect("failed to build HTTP response"),
-    };
-
-    Ok(response)
+    Ok(context
+        .route_http_request(&path_segments, &body, cmd_tx)
+        .await
+        .unwrap_or_else(not_acceptable))
 }
 
 async fn serve(
