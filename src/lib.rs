@@ -21,7 +21,9 @@
         clippy::indexing_slicing,
         clippy::panic,
         clippy::panic_in_result_fn,
+        clippy::undocumented_unsafe_blocks,
         clippy::unwrap_used,
+        reason = "unit tests may unwrap, index, panic, and exercise C FFI directly"
     )
 )]
 
