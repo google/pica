@@ -26,7 +26,7 @@
 mod common;
 
 use clap::Parser;
-use common::{DeviceEvent, drain_packets, spawn_device, wait_for_tick};
+use common::{DeviceEvent, drain_packets, init_tracing, spawn_device, wait_for_tick};
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Request, Response, Server, StatusCode as HttpStatusCode, body};
 use parking_lot::Mutex;
@@ -589,14 +589,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug")),
-        )
-        .init();
+    init_tracing();
 
     let args = Args::parse();
     if args.uci_port == args.web_port {
