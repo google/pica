@@ -575,7 +575,7 @@ impl Pica {
         Some(measurements)
     }
 
-    pub fn ranging(&mut self, device_handle: Handle, session_id: u32) {
+    pub(super) fn ranging(&mut self, device_handle: Handle, session_id: u32) {
         tracing::debug!("[{device_handle}] Ranging event");
         tracing::debug!("  session_id={session_id}");
 

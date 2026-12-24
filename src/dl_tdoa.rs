@@ -718,7 +718,7 @@ impl Pica {
             .collect()
     }
 
-    pub fn dl_tdoa_ranging(&mut self, device_handle: Handle, session_id: u32) {
+    pub(super) fn dl_tdoa_ranging(&mut self, device_handle: Handle, session_id: u32) {
         let Some(session) = self
             .get_device(device_handle)
             .and_then(|d| d.session(session_id))
