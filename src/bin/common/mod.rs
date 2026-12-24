@@ -23,14 +23,17 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 pub fn init_tracing() {
-    tracing_subscriber::fmt()
+    let subscriber = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug")),
-        )
-        .init();
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()));
+    #[cfg(feature = "env-filter")]
+    let subscriber = subscriber.with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    );
+    #[cfg(not(feature = "env-filter"))]
+    let subscriber = subscriber.with_max_level(tracing::Level::INFO);
+    subscriber.init();
 }
 
 pub enum DeviceEvent {
