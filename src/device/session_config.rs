@@ -17,10 +17,12 @@ use std::time::Instant;
 
 use pdl_runtime::Packet;
 
-use crate::MacAddress;
-use crate::app_config::SubSessionKey;
-use crate::packets::uci::{self, *};
-use crate::session::Session;
+use crate::{
+    MacAddress,
+    app_config::AppConfig,
+    packets::uci::{self, *},
+    session::Session,
+};
 
 use super::{CommandOutput, Device, DeviceEffect, MAX_NUMBER_OF_CONTROLEES, MAX_SESSION};
 
@@ -142,35 +144,13 @@ impl Device {
             .into();
         };
 
-        if !session.is_supported_session_type() {
-            return SessionSetAppConfigRsp {
-                status: uci::Status::Rejected,
-                cfg_status: vec![],
-            }
-            .into();
-        }
-
-        if session.state == SessionState::SessionStateActive {
-            const IMMUTABLE_PARAMETERS: &[AppConfigTlvType] = &[AppConfigTlvType::AoaResultReq];
-            if cmd
-                .tlvs
-                .iter()
-                .any(|cfg| IMMUTABLE_PARAMETERS.contains(&cfg.cfg_id))
-            {
-                return SessionSetAppConfigRsp {
-                    status: uci::Status::ErrorSessionActive,
-                    cfg_status: vec![],
-                }
-                .into();
-            }
-        }
-
-        if !matches!(
+        let valid_state = matches!(
             session.state,
             SessionState::SessionStateInit
                 | SessionState::SessionStateIdle
                 | SessionState::SessionStateActive
-        ) {
+        );
+        if !session.is_supported_session_type() || !valid_state {
             return SessionSetAppConfigRsp {
                 status: uci::Status::Rejected,
                 cfg_status: Vec::new(),
@@ -178,119 +158,63 @@ impl Device {
             .into();
         }
 
-        let mut app_config = session.app_config.clone();
-        let mut invalid_parameters = vec![];
-        let resets_ccc_sts = cmd
-            .tlvs
-            .iter()
-            .any(|cfg| cfg.cfg_id == AppConfigTlvType::StsIndex);
-        let has_near = cmd
-            .tlvs
-            .iter()
-            .any(|cfg| cfg.cfg_id == AppConfigTlvType::NearProximityConfig);
-        let has_far = cmd
-            .tlvs
-            .iter()
-            .any(|cfg| cfg.cfg_id == AppConfigTlvType::FarProximityConfig);
-        let has_ranging_duration = cmd
-            .tlvs
-            .iter()
-            .any(|cfg| cfg.cfg_id == AppConfigTlvType::RangingDuration);
-        // Defer DeviceMacAddress and DstMacAddress so MacAddressMode and
-        // NumberOfControlees take effect first regardless of TLV order in the command.
-        let (deferred_tlvs, immediate_tlvs): (Vec<_>, Vec<_>) =
-            cmd.tlvs.into_iter().partition(|cfg| {
-                matches!(
-                    cfg.cfg_id,
-                    uci::AppConfigTlvType::DeviceMacAddress | uci::AppConfigTlvType::DstMacAddress
-                )
-            });
-        for cfg in immediate_tlvs.into_iter().chain(deferred_tlvs) {
-            match app_config.set(cfg.cfg_id, &cfg.v) {
-                Ok(_) => (),
-                Err(_) => invalid_parameters.push(AppConfigStatus {
-                    cfg_id: cfg.cfg_id,
-                    status: uci::Status::InvalidParam,
-                }),
-            }
-        }
-
-        if !app_config.has_valid_proximity_bounds()
-            && !invalid_parameters.iter().any(|p| {
-                matches!(
-                    p.cfg_id,
-                    AppConfigTlvType::NearProximityConfig | AppConfigTlvType::FarProximityConfig
-                )
-            })
-        {
-            if has_near {
-                invalid_parameters.push(AppConfigStatus {
-                    cfg_id: AppConfigTlvType::NearProximityConfig,
-                    status: uci::Status::InvalidParam,
-                });
-            }
-            if has_far {
-                invalid_parameters.push(AppConfigStatus {
-                    cfg_id: AppConfigTlvType::FarProximityConfig,
-                    status: uci::Status::InvalidParam,
-                });
-            }
-        }
-
+        const IMMUTABLE_ACTIVE_PARAMETERS: &[AppConfigTlvType] = &[AppConfigTlvType::AoaResultReq];
         if session.state == SessionState::SessionStateActive
-            && has_ranging_duration
-            && app_config.ranging_duration() == 0
-            && !invalid_parameters
+            && cmd
+                .tlvs
                 .iter()
-                .any(|p| p.cfg_id == AppConfigTlvType::RangingDuration)
+                .any(|cfg| IMMUTABLE_ACTIVE_PARAMETERS.contains(&cfg.cfg_id))
         {
-            invalid_parameters.push(AppConfigStatus {
-                cfg_id: AppConfigTlvType::RangingDuration,
-                status: uci::Status::InvalidParam,
-            });
+            return SessionSetAppConfigRsp {
+                status: uci::Status::ErrorSessionActive,
+                cfg_status: Vec::new(),
+            }
+            .into();
         }
 
-        if !app_config.has_mandatory_parameters() {
+        let applied = session.app_config.apply_tlvs(session.state, cmd.tlvs);
+
+        if !applied.app_config.has_mandatory_parameters() {
             tracing::error!(
                 "[{}:0x{session_handle:x}] missing mandatory APP config parameters",
                 self.handle
             );
             return SessionSetAppConfigRsp {
                 status: uci::Status::Rejected,
-                cfg_status: vec![],
+                cfg_status: Vec::new(),
             }
             .into();
         }
 
-        if invalid_parameters.is_empty() {
-            if resets_ccc_sts {
-                session.ccc_last_sts_index_used = None;
-            }
-            session.set_app_config(app_config, now);
-            let effects = if session.state == SessionState::SessionStateInit {
-                session
-                    .set_state(
-                        SessionState::SessionStateIdle,
-                        ReasonCode::StateChangeWithSessionManagementCommands,
-                    )
-                    .map(DeviceEffect::send_control)
-            } else {
-                None
-            };
-            CommandOutput::with_effects(
-                SessionSetAppConfigRsp {
-                    status: uci::Status::Ok,
-                    cfg_status: invalid_parameters,
-                },
-                effects,
-            )
-        } else {
-            SessionSetAppConfigRsp {
+        if !applied.invalid_parameters.is_empty() {
+            return SessionSetAppConfigRsp {
                 status: uci::Status::InvalidParam,
-                cfg_status: invalid_parameters,
+                cfg_status: applied.invalid_parameters,
             }
-            .into()
+            .into();
         }
+
+        if applied.resets_ccc_sts {
+            session.ccc_last_sts_index_used = None;
+        }
+        session.set_app_config(applied.app_config, now);
+        let effects = if session.state == SessionState::SessionStateInit {
+            session
+                .set_state(
+                    SessionState::SessionStateIdle,
+                    ReasonCode::StateChangeWithSessionManagementCommands,
+                )
+                .map(DeviceEffect::send_control)
+        } else {
+            None
+        };
+        CommandOutput::with_effects(
+            SessionSetAppConfigRsp {
+                status: uci::Status::Ok,
+                cfg_status: Vec::new(),
+            },
+            effects,
+        )
     }
 
     pub fn session_get_app_config(&self, cmd: SessionGetAppConfigCmd) -> SessionGetAppConfigRsp {
@@ -392,176 +316,49 @@ impl Device {
             .into();
         };
 
-        if (session.state != SessionState::SessionStateActive
-            && session.state != SessionState::SessionStateIdle)
-            || session.app_config.device_type() != Some(DeviceType::Controller)
-            || session.app_config.multi_node_mode() != Some(MultiNodeMode::OneToMany)
-            || session.app_config.mac_address_mode() != MacAddressMode::Mode0
-        {
+        let valid_session = matches!(
+            session.state,
+            SessionState::SessionStateActive | SessionState::SessionStateIdle
+        ) && session.app_config.device_type() == Some(DeviceType::Controller)
+            && session.app_config.multi_node_mode() == Some(MultiNodeMode::OneToMany)
+            && session.app_config.mac_address_mode() == MacAddressMode::Mode0;
+        if !valid_session {
             return SessionUpdateControllerMulticastListRsp {
                 status: uci::Status::Rejected,
                 controlee_status: vec![],
             }
             .into();
         }
-        let action = cmd.action;
-        let mut dst_addresses: Vec<MacAddress> = session.app_config.dst_mac_address().collect();
-        let new_controlees: Vec<Controlee> = match action {
-            UpdateMulticastListAction::AddControlee
-            | UpdateMulticastListAction::RemoveControlee => {
-                if let Ok(packet) =
-                    SessionUpdateControllerMulticastListCmdPayload::decode_full(&cmd.payload)
-                {
-                    packet
-                        .controlees
-                        .iter()
-                        .map(|controlee| controlee.into())
-                        .collect()
-                } else {
-                    return SessionUpdateControllerMulticastListRsp {
-                        status: uci::Status::SyntaxError,
-                        controlee_status: vec![],
-                    }
-                    .into();
-                }
-            }
-            UpdateMulticastListAction::AddControleeWithShortSubSessionKey => {
-                if let Ok(packet) =
-                    SessionUpdateControllerMulticastListCmd_2_0_16_Byte_Payload::decode_full(
-                        &cmd.payload,
-                    )
-                {
-                    packet
-                        .controlees
-                        .iter()
-                        .map(|controlee| controlee.into())
-                        .collect()
-                } else {
-                    return SessionUpdateControllerMulticastListRsp {
-                        status: uci::Status::SyntaxError,
-                        controlee_status: vec![],
-                    }
-                    .into();
-                }
-            }
-            UpdateMulticastListAction::AddControleeWithExtendedSubSessionKey => {
-                if let Ok(packet) =
-                    SessionUpdateControllerMulticastListCmd_2_0_32_Byte_Payload::decode_full(
-                        &cmd.payload,
-                    )
-                {
-                    packet
-                        .controlees
-                        .iter()
-                        .map(|controlee| controlee.into())
-                        .collect()
-                } else {
-                    return SessionUpdateControllerMulticastListRsp {
-                        status: uci::Status::SyntaxError,
-                        controlee_status: vec![],
-                    }
-                    .into();
-                }
-            }
-        };
-        let mut controlee_status_ntf = Vec::new();
-        let mut controlee_status_rsp = Vec::new();
-        let mut status = uci::Status::Ok;
-        let mut effects = Vec::new();
 
-        match action {
+        let Some(controlees) = cmd.controlee_short_addresses() else {
+            return SessionUpdateControllerMulticastListRsp {
+                status: uci::Status::SyntaxError,
+                controlee_status: vec![],
+            }
+            .into();
+        };
+
+        let mut dst_addresses: Vec<MacAddress> = session.app_config.dst_mac_address().collect();
+        let mut result = match cmd.action {
+            UpdateMulticastListAction::RemoveControlee => {
+                session.remove_multicast_controlees(&mut dst_addresses, &controlees)
+            }
             UpdateMulticastListAction::AddControlee
             | UpdateMulticastListAction::AddControleeWithShortSubSessionKey
             | UpdateMulticastListAction::AddControleeWithExtendedSubSessionKey => {
-                let subsession_key_not_applicable = matches!(
-                    action,
-                    UpdateMulticastListAction::AddControleeWithShortSubSessionKey
-                        | UpdateMulticastListAction::AddControleeWithExtendedSubSessionKey
-                ) && session.app_config.sts_config()
-                    != uci::StsConfig::ProvisionedForResponderSubSessionKey;
-                if !subsession_key_not_applicable
-                    && !new_controlees.is_empty()
-                    && dst_addresses.len() >= MAX_NUMBER_OF_CONTROLEES
+                match session.add_multicast_controlees(cmd.action, &mut dst_addresses, &controlees)
                 {
-                    return SessionUpdateControllerMulticastListRsp {
-                        status: uci::Status::ErrorMulticastListFull,
-                        controlee_status: vec![],
-                    }
-                    .into();
-                }
-                for controlee in new_controlees {
-                    let mut update_status = MulticastUpdateStatus::OkMulticastListUpdate;
-                    if subsession_key_not_applicable {
-                        // If Action is 0x02 or 0x03 for STS_CONFIG values other than
-                        // 0x04, the UWBS shall return SESSION_UPDATE_CONTROLLER_MULTICAST_LIST_NTF
-                        // with Status set to STATUS_ERROR_SUB_SESSION_KEY_NOT_APPLICABLE for each
-                        // Controlee in the Controlee List.
-                        status = uci::Status::Failed;
-                        update_status = MulticastUpdateStatus::ErrorSubSessionKeyNotApplicable;
-                        controlee_status_ntf.push(ControleeStatus {
-                            mac_address: controlee.short_address,
-                            status: update_status,
-                        });
-                    } else {
-                        let address = MacAddress::Short(controlee.short_address);
-                        if !dst_addresses.contains(&address) {
-                            if dst_addresses.len() == MAX_NUMBER_OF_CONTROLEES {
-                                status = uci::Status::Failed;
-                                update_status = MulticastUpdateStatus::ErrorMulticastListFull;
-                            } else {
-                                dst_addresses.push(address);
-                            };
-                        } else {
-                            status = uci::Status::Failed;
-                            update_status = MulticastUpdateStatus::ErrorAddressAlreadyPresent;
+                    Ok(result) => result,
+                    Err(status) => {
+                        return SessionUpdateControllerMulticastListRsp {
+                            status,
+                            controlee_status: vec![],
                         }
+                        .into();
                     }
-                    controlee_status_rsp.push(ControleeStatus {
-                        mac_address: controlee.short_address,
-                        status: update_status,
-                    });
                 }
             }
-            UpdateMulticastListAction::RemoveControlee => {
-                for controlee in new_controlees {
-                    let address = MacAddress::Short(controlee.short_address);
-                    let attempt_count = session.app_config.in_band_termination_attempt_count();
-                    let mut update_status = MulticastUpdateStatus::OkMulticastListUpdate;
-                    if !dst_addresses.contains(&address) {
-                        status = uci::Status::Failed;
-                        update_status = MulticastUpdateStatus::ErrorAddressNotFound;
-                    } else {
-                        dst_addresses.retain(|value| *value != address);
-                        // If IN_BAND_TERMINATION_ATTEMPT_COUNT is not equal to 0x00, then the
-                        // UWBS shall transmit the RCM with the “Stop Ranging” bit set to ‘1’
-                        // for IN_BAND_TERMINATION_ATTEMPT_COUNT times to the corresponding
-                        // Controlee.
-                        if attempt_count != 0 {
-                            effects.push(DeviceEffect::StopControleeRanging {
-                                mac_address: address,
-                                session_id: session_handle,
-                            });
-                        }
-                        // Following requirements are applicable when the action is set to Delete (Action field set to 0x01):
-                        // When the command is received while the Session State is SESSION_STATE_ACTIVE,
-                        // For requested Controlees present in the multicast list,
-                        // UWBS shall send the SESSION_UPDATE_CONTROLLER_MULTICAST_LIST_NTF and the
-                        // corresponding Controlee status shall be set to STATUS_OK_MULTICAST_LIST_UPDATE
-                        // in the Status List of SESSION_UPDATE_CONTROLLER_MULTICAST_LIST_NTF.
-                        if session.state == SessionState::SessionStateActive {
-                            controlee_status_ntf.push(ControleeStatus {
-                                mac_address: controlee.short_address,
-                                status: update_status,
-                            });
-                        }
-                    }
-                    controlee_status_rsp.push(ControleeStatus {
-                        mac_address: controlee.short_address,
-                        status: update_status,
-                    });
-                }
-            }
-        }
+        };
 
         session
             .app_config
@@ -575,7 +372,7 @@ impl Device {
             dst_addresses.is_empty() && session.state == SessionState::SessionStateActive;
         if deactivated {
             session.stop_ranging();
-            effects.extend(
+            result.effects.extend(
                 session
                     .set_state(
                         SessionState::SessionStateIdle,
@@ -585,72 +382,299 @@ impl Device {
             );
         }
 
-        if !controlee_status_ntf.is_empty() {
-            effects.push(DeviceEffect::send_control(
+        if !result.controlee_status_ntf.is_empty() {
+            result.effects.push(DeviceEffect::send_control(
                 SessionUpdateControllerMulticastListNtf {
-                    controlee_status: controlee_status_ntf,
+                    controlee_status: result.controlee_status_ntf,
                     session_token: session_handle,
                 },
             ));
         }
 
         if deactivated {
-            effects.extend(
+            result.effects.extend(
                 self.on_session_deactivated()
                     .map(DeviceEffect::send_control),
             );
         }
 
-        let controlee_status = if status == uci::Status::Ok {
+        let controlee_status = if result.status == uci::Status::Ok {
             vec![]
         } else {
-            controlee_status_rsp
+            result.controlee_status_rsp
         };
 
         CommandOutput::with_effects(
             SessionUpdateControllerMulticastListRsp {
-                status,
+                status: result.status,
                 controlee_status,
             },
-            effects,
+            result.effects,
         )
     }
 }
 
-struct Controlee {
-    short_address: [u8; 2],
-    #[allow(dead_code)]
-    sub_session_id: u32,
-    #[allow(dead_code)]
-    session_key: SubSessionKey,
+struct AppliedAppConfig {
+    app_config: AppConfig,
+    invalid_parameters: Vec<AppConfigStatus>,
+    resets_ccc_sts: bool,
 }
 
-impl From<&uci::Controlee> for Controlee {
-    fn from(value: &uci::Controlee) -> Self {
-        Controlee {
-            short_address: value.short_address,
-            sub_session_id: value.subsession_id,
-            session_key: SubSessionKey::None,
+struct CrossParamValidationFlags {
+    has_near: bool,
+    has_far: bool,
+    has_ranging_duration: bool,
+}
+
+impl CrossParamValidationFlags {
+    fn from_tlvs(tlvs: &[AppConfigTlv]) -> Self {
+        Self {
+            has_near: tlvs
+                .iter()
+                .any(|cfg| cfg.cfg_id == AppConfigTlvType::NearProximityConfig),
+            has_far: tlvs
+                .iter()
+                .any(|cfg| cfg.cfg_id == AppConfigTlvType::FarProximityConfig),
+            has_ranging_duration: tlvs
+                .iter()
+                .any(|cfg| cfg.cfg_id == AppConfigTlvType::RangingDuration),
         }
     }
 }
 
-impl From<&uci::Controlee_V2_0_16_Byte_Version> for Controlee {
-    fn from(value: &uci::Controlee_V2_0_16_Byte_Version) -> Self {
-        Controlee {
-            short_address: value.short_address,
-            sub_session_id: value.subsession_id,
-            session_key: SubSessionKey::Short(value.subsession_key),
+impl AppConfig {
+    fn apply_tlvs(&self, session_state: SessionState, tlvs: Vec<AppConfigTlv>) -> AppliedAppConfig {
+        let mut app_config = self.clone();
+        let mut invalid_parameters = Vec::new();
+        let resets_ccc_sts = tlvs
+            .iter()
+            .any(|cfg| cfg.cfg_id == AppConfigTlvType::StsIndex);
+        let flags = CrossParamValidationFlags::from_tlvs(&tlvs);
+
+        // Defer DeviceMacAddress and DstMacAddress so MacAddressMode and
+        // NumberOfControlees take effect first regardless of TLV order in the command.
+        let (deferred_tlvs, immediate_tlvs): (Vec<_>, Vec<_>) = tlvs.into_iter().partition(|cfg| {
+            matches!(
+                cfg.cfg_id,
+                AppConfigTlvType::DeviceMacAddress | AppConfigTlvType::DstMacAddress
+            )
+        });
+        for cfg in immediate_tlvs.into_iter().chain(deferred_tlvs) {
+            if app_config.set(cfg.cfg_id, &cfg.v).is_err() {
+                invalid_parameters.push(AppConfigStatus {
+                    cfg_id: cfg.cfg_id,
+                    status: uci::Status::InvalidParam,
+                });
+            }
+        }
+
+        app_config.validate_cross_params(session_state, &flags, &mut invalid_parameters);
+
+        AppliedAppConfig {
+            app_config,
+            invalid_parameters,
+            resets_ccc_sts,
+        }
+    }
+
+    fn validate_cross_params(
+        &self,
+        session_state: SessionState,
+        flags: &CrossParamValidationFlags,
+        invalid_parameters: &mut Vec<AppConfigStatus>,
+    ) {
+        let proximity_already_invalid = invalid_parameters.iter().any(|p| {
+            matches!(
+                p.cfg_id,
+                AppConfigTlvType::NearProximityConfig | AppConfigTlvType::FarProximityConfig
+            )
+        });
+        if !self.has_valid_proximity_bounds() && !proximity_already_invalid {
+            if flags.has_near {
+                invalid_parameters.push(AppConfigStatus {
+                    cfg_id: AppConfigTlvType::NearProximityConfig,
+                    status: uci::Status::InvalidParam,
+                });
+            }
+            if flags.has_far {
+                invalid_parameters.push(AppConfigStatus {
+                    cfg_id: AppConfigTlvType::FarProximityConfig,
+                    status: uci::Status::InvalidParam,
+                });
+            }
+        }
+
+        let ranging_duration_already_invalid = invalid_parameters
+            .iter()
+            .any(|p| p.cfg_id == AppConfigTlvType::RangingDuration);
+        if session_state == SessionState::SessionStateActive
+            && flags.has_ranging_duration
+            && self.ranging_duration() == 0
+            && !ranging_duration_already_invalid
+        {
+            invalid_parameters.push(AppConfigStatus {
+                cfg_id: AppConfigTlvType::RangingDuration,
+                status: uci::Status::InvalidParam,
+            });
         }
     }
 }
 
-impl From<&uci::Controlee_V2_0_32_Byte_Version> for Controlee {
-    fn from(value: &uci::Controlee_V2_0_32_Byte_Version) -> Self {
-        Controlee {
-            short_address: value.short_address,
-            sub_session_id: value.subsession_id,
-            session_key: SubSessionKey::Extended(value.subsession_key),
+struct MulticastUpdateResult {
+    status: uci::Status,
+    controlee_status_rsp: Vec<ControleeStatus>,
+    controlee_status_ntf: Vec<ControleeStatus>,
+    effects: Vec<DeviceEffect>,
+}
+
+impl SessionUpdateControllerMulticastListCmd {
+    fn controlee_short_addresses(&self) -> Option<Vec<[u8; 2]>> {
+        match self.action {
+            UpdateMulticastListAction::AddControlee
+            | UpdateMulticastListAction::RemoveControlee => {
+                SessionUpdateControllerMulticastListCmdPayload::decode_full(&self.payload)
+                    .ok()
+                    .map(|p| p.controlees.into_iter().map(|c| c.short_address).collect())
+            }
+            UpdateMulticastListAction::AddControleeWithShortSubSessionKey => {
+                SessionUpdateControllerMulticastListCmd_2_0_16_Byte_Payload::decode_full(
+                    &self.payload,
+                )
+                .ok()
+                .map(|p| p.controlees.into_iter().map(|c| c.short_address).collect())
+            }
+            UpdateMulticastListAction::AddControleeWithExtendedSubSessionKey => {
+                SessionUpdateControllerMulticastListCmd_2_0_32_Byte_Payload::decode_full(
+                    &self.payload,
+                )
+                .ok()
+                .map(|p| p.controlees.into_iter().map(|c| c.short_address).collect())
+            }
+        }
+    }
+}
+
+impl Session {
+    fn add_multicast_controlees(
+        &self,
+        action: UpdateMulticastListAction,
+        dst_addresses: &mut Vec<MacAddress>,
+        controlees: &[[u8; 2]],
+    ) -> Result<MulticastUpdateResult, uci::Status> {
+        let requires_subsession_key = matches!(
+            action,
+            UpdateMulticastListAction::AddControleeWithShortSubSessionKey
+                | UpdateMulticastListAction::AddControleeWithExtendedSubSessionKey
+        );
+        if requires_subsession_key
+            && self.app_config.sts_config() != uci::StsConfig::ProvisionedForResponderSubSessionKey
+        {
+            // If Action is 0x02 or 0x03 for STS_CONFIG values other than 0x04, the UWBS shall
+            // return SESSION_UPDATE_CONTROLLER_MULTICAST_LIST_NTF with Status set to
+            // STATUS_ERROR_SUB_SESSION_KEY_NOT_APPLICABLE for each Controlee in the Controlee
+            // List.
+            let statuses: Vec<_> = controlees
+                .iter()
+                .map(|&mac_address| ControleeStatus {
+                    mac_address,
+                    status: MulticastUpdateStatus::ErrorSubSessionKeyNotApplicable,
+                })
+                .collect();
+            let status = if statuses.is_empty() {
+                uci::Status::Ok
+            } else {
+                uci::Status::Failed
+            };
+            return Ok(MulticastUpdateResult {
+                status,
+                controlee_status_rsp: statuses.clone(),
+                controlee_status_ntf: statuses,
+                effects: Vec::new(),
+            });
+        }
+
+        if !controlees.is_empty() && dst_addresses.len() >= MAX_NUMBER_OF_CONTROLEES {
+            return Err(uci::Status::ErrorMulticastListFull);
+        }
+
+        let mut status = uci::Status::Ok;
+        let mut controlee_status_rsp = Vec::with_capacity(controlees.len());
+        for &short_address in controlees {
+            let address = MacAddress::Short(short_address);
+            let update_status = if dst_addresses.contains(&address) {
+                status = uci::Status::Failed;
+                MulticastUpdateStatus::ErrorAddressAlreadyPresent
+            } else if dst_addresses.len() == MAX_NUMBER_OF_CONTROLEES {
+                status = uci::Status::Failed;
+                MulticastUpdateStatus::ErrorMulticastListFull
+            } else {
+                dst_addresses.push(address);
+                MulticastUpdateStatus::OkMulticastListUpdate
+            };
+            controlee_status_rsp.push(ControleeStatus {
+                mac_address: short_address,
+                status: update_status,
+            });
+        }
+
+        Ok(MulticastUpdateResult {
+            status,
+            controlee_status_rsp,
+            controlee_status_ntf: Vec::new(),
+            effects: Vec::new(),
+        })
+    }
+
+    fn remove_multicast_controlees(
+        &self,
+        dst_addresses: &mut Vec<MacAddress>,
+        controlees: &[[u8; 2]],
+    ) -> MulticastUpdateResult {
+        let attempt_count = self.app_config.in_band_termination_attempt_count();
+        let is_active = self.state == SessionState::SessionStateActive;
+        let mut status = uci::Status::Ok;
+        let mut controlee_status_rsp = Vec::with_capacity(controlees.len());
+        let mut controlee_status_ntf = Vec::new();
+        let mut effects = Vec::new();
+
+        for &short_address in controlees {
+            let address = MacAddress::Short(short_address);
+            let update_status = if dst_addresses.contains(&address) {
+                dst_addresses.retain(|value| *value != address);
+                // If IN_BAND_TERMINATION_ATTEMPT_COUNT is not equal to 0x00, then the UWBS shall
+                // transmit the RCM with the "Stop Ranging" bit set to '1' for
+                // IN_BAND_TERMINATION_ATTEMPT_COUNT times to the corresponding Controlee.
+                if attempt_count != 0 {
+                    effects.push(DeviceEffect::StopControleeRanging {
+                        mac_address: address,
+                        session_id: self.id,
+                    });
+                }
+                // When Action is Delete (0x01) while SESSION_STATE_ACTIVE, report
+                // STATUS_OK_MULTICAST_LIST_UPDATE in SESSION_UPDATE_CONTROLLER_MULTICAST_LIST_NTF
+                // for each controlee that was present in the multicast list.
+                if is_active {
+                    controlee_status_ntf.push(ControleeStatus {
+                        mac_address: short_address,
+                        status: MulticastUpdateStatus::OkMulticastListUpdate,
+                    });
+                }
+                MulticastUpdateStatus::OkMulticastListUpdate
+            } else {
+                status = uci::Status::Failed;
+                MulticastUpdateStatus::ErrorAddressNotFound
+            };
+            controlee_status_rsp.push(ControleeStatus {
+                mac_address: short_address,
+                status: update_status,
+            });
+        }
+
+        MulticastUpdateResult {
+            status,
+            controlee_status_rsp,
+            controlee_status_ntf,
+            effects,
         }
     }
 }

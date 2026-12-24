@@ -207,62 +207,57 @@ impl Device {
     }
 }
 
-fn finish_twr_round(
-    device: &mut Device,
-    session_id: u32,
-    measurements: Vec<(PeerKey, TwoWayRangingMeasurement)>,
-    local_packets: &mut Vec<UciPacket>,
-) -> Vec<DeviceEffect> {
-    let Some(session) = device.session_mut(session_id) else {
-        return Vec::new();
-    };
-    if session.session_type() == SessionType::FiraDataTransferSession {
-        return Vec::new();
+impl Session {
+    fn filter_twr_measurements(
+        &mut self,
+        measurements: Vec<(PeerKey, TwoWayRangingMeasurement)>,
+    ) -> Option<Vec<TwoWayRangingMeasurement>> {
+        match self.app_config.effective_session_info_ntf_config() {
+            uci::SessionInfoNtfConfig::Disable => None,
+            uci::SessionInfoNtfConfig::Enable => {
+                Some(measurements.into_iter().map(|(_, m)| m).collect())
+            }
+            uci::SessionInfoNtfConfig::EnableProximityTrigger
+            | uci::SessionInfoNtfConfig::EnableAoaTrigger
+            | uci::SessionInfoNtfConfig::EnableProximityAoaTrigger => {
+                let filtered: Vec<_> = measurements
+                    .into_iter()
+                    .filter_map(|(_, m)| m.is_within_bounds(&self.app_config).then_some(m))
+                    .collect();
+                (!filtered.is_empty()).then_some(filtered)
+            }
+            uci::SessionInfoNtfConfig::EnableProximityEdgeTrigger
+            | uci::SessionInfoNtfConfig::EnableAoaEdgeTrigger
+            | uci::SessionInfoNtfConfig::EnableProximityAoaEdgeTrigger => {
+                self.in_range_peers
+                    .retain(|key| measurements.iter().any(|(k, _)| k == key));
+                let emitted: Vec<_> = measurements
+                    .into_iter()
+                    .filter_map(|(key, m)| {
+                        let changed = if m.is_within_bounds(&self.app_config) {
+                            self.in_range_peers.insert(key)
+                        } else {
+                            self.in_range_peers.remove(&key)
+                        };
+                        changed.then_some(m)
+                    })
+                    .collect();
+                (!emitted.is_empty()).then_some(emitted)
+            }
+        }
     }
 
-    let (send_ntf, measurements) = match session.app_config.effective_session_info_ntf_config() {
-        uci::SessionInfoNtfConfig::Disable => (false, Vec::new()),
-        uci::SessionInfoNtfConfig::Enable => {
-            (true, measurements.into_iter().map(|(_, m)| m).collect())
-        }
-        uci::SessionInfoNtfConfig::EnableProximityTrigger
-        | uci::SessionInfoNtfConfig::EnableAoaTrigger
-        | uci::SessionInfoNtfConfig::EnableProximityAoaTrigger => {
-            let filtered: Vec<_> = measurements
-                .into_iter()
-                .filter_map(|(_, m)| m.is_within_bounds(&session.app_config).then_some(m))
-                .collect();
-            (!filtered.is_empty(), filtered)
-        }
-        uci::SessionInfoNtfConfig::EnableProximityEdgeTrigger
-        | uci::SessionInfoNtfConfig::EnableAoaEdgeTrigger
-        | uci::SessionInfoNtfConfig::EnableProximityAoaEdgeTrigger => {
-            session
-                .in_range_peers
-                .retain(|key| measurements.iter().any(|(k, _)| k == key));
-            let emitted: Vec<_> = measurements
-                .into_iter()
-                .filter_map(|(key, m)| {
-                    let changed = if m.is_within_bounds(&session.app_config) {
-                        session.in_range_peers.insert(key)
-                    } else {
-                        session.in_range_peers.remove(&key)
-                    };
-                    changed.then_some(m)
-                })
-                .collect();
-            (!emitted.is_empty(), emitted)
-        }
-    };
-
-    if send_ntf {
-        let ntf_packet = match session.app_config.mac_address_mode() {
+    fn encode_twr_session_info_ntf(
+        &self,
+        measurements: Vec<TwoWayRangingMeasurement>,
+    ) -> Option<UciPacket> {
+        match self.app_config.mac_address_mode() {
             uci::MacAddressMode::Mode0 => Some(
                 ShortMacTwoWaySessionInfoNtf {
-                    sequence_number: session.sequence_number,
-                    session_token: session_id,
+                    sequence_number: self.sequence_number,
+                    session_token: self.id,
                     rcr_indicator: 0,
-                    current_ranging_interval: session.ranging_interval_ms(),
+                    current_ranging_interval: self.ranging_interval_ms(),
                     two_way_ranging_measurements: measurements
                         .into_iter()
                         .filter_map(|m| match m {
@@ -277,10 +272,10 @@ fn finish_twr_round(
             ),
             uci::MacAddressMode::Mode2 => Some(
                 ExtendedMacTwoWaySessionInfoNtf {
-                    sequence_number: session.sequence_number,
-                    session_token: session_id,
+                    sequence_number: self.sequence_number,
+                    session_token: self.id,
                     rcr_indicator: 0,
-                    current_ranging_interval: session.ranging_interval_ms(),
+                    current_ranging_interval: self.ranging_interval_ms(),
                     two_way_ranging_measurements: measurements
                         .into_iter()
                         .filter_map(|m| match m {
@@ -297,12 +292,28 @@ fn finish_twr_round(
                 tracing::warn!("Unsupported MAC address mode {mode:?}");
                 None
             }
-        };
-
-        if let Some(packet) = ntf_packet {
-            local_packets.push(packet);
-            session.sequence_number = session.sequence_number.wrapping_add(1);
         }
+    }
+}
+
+fn finish_twr_round(
+    device: &mut Device,
+    session_id: u32,
+    measurements: Vec<(PeerKey, TwoWayRangingMeasurement)>,
+    local_packets: &mut Vec<UciPacket>,
+) -> Vec<DeviceEffect> {
+    let Some(session) = device.session_mut(session_id) else {
+        return Vec::new();
+    };
+    if session.session_type() == SessionType::FiraDataTransferSession {
+        return Vec::new();
+    }
+
+    if let Some(measurements) = session.filter_twr_measurements(measurements)
+        && let Some(packet) = session.encode_twr_session_info_ntf(measurements)
+    {
+        local_packets.push(packet);
+        session.sequence_number = session.sequence_number.wrapping_add(1);
     }
 
     session.ranging_count += 1;
@@ -312,6 +323,12 @@ fn finish_twr_round(
     } else {
         Vec::new()
     }
+}
+
+enum TwrPeer {
+    Found(Handle),
+    Unavailable,
+    SuppressRound,
 }
 
 impl Pica {
@@ -494,6 +511,37 @@ impl Pica {
         }
     }
 
+    fn resolve_twr_peer(
+        &self,
+        device_handle: Handle,
+        session_id: u32,
+        session: &Session,
+        mac_address: MacAddress,
+    ) -> TwrPeer {
+        if let Some(anchor_handle) = self.anchor_handle(mac_address) {
+            return TwrPeer::Found(anchor_handle);
+        }
+        let Some(peer_entry) = self.devices.values().find(|peer_entry| {
+            peer_entry.device.handle != device_handle
+                && peer_entry.device.can_start_ranging(session, session_id)
+                && peer_entry
+                    .device
+                    .session(session_id)
+                    .and_then(|s| s.app_config.device_mac_address())
+                    == Some(mac_address)
+        }) else {
+            return TwrPeer::Unavailable;
+        };
+        if !Self::is_peer_suspended(&peer_entry.device, session_id) {
+            return TwrPeer::Found(peer_entry.device.handle);
+        }
+        if session.app_config.device_type() == Some(uci::DeviceType::Controlee) {
+            TwrPeer::SuppressRound
+        } else {
+            TwrPeer::Unavailable
+        }
+    }
+
     fn collect_twr_measurements(
         &self,
         device_handle: Handle,
@@ -506,28 +554,12 @@ impl Pica {
 
         let mut measurements = Vec::new();
         for mac_address in session.get_dst_mac_address() {
-            let peer_handle = if let Some(anchor_handle) = self.anchor_handle(mac_address) {
-                Some(anchor_handle)
-            } else if let Some(peer_entry) = self.devices.values().find(|peer_entry| {
-                peer_entry.device.handle != device_handle
-                    && peer_entry.device.can_start_ranging(session, session_id)
-                    && peer_entry
-                        .device
-                        .session(session_id)
-                        .and_then(|s| s.app_config.device_mac_address())
-                        == Some(mac_address)
-            }) {
-                if Self::is_peer_suspended(&peer_entry.device, session_id) {
-                    if session.app_config.device_type() == Some(uci::DeviceType::Controlee) {
-                        return None;
-                    }
-                    None
-                } else {
-                    Some(peer_entry.device.handle)
-                }
-            } else {
-                None
-            };
+            let peer_handle =
+                match self.resolve_twr_peer(device_handle, session_id, session, mac_address) {
+                    TwrPeer::Found(handle) => Some(handle),
+                    TwrPeer::Unavailable => None,
+                    TwrPeer::SuppressRound => return None,
+                };
             measurements.push((
                 PeerKey::Mac(mac_address),
                 self.two_way_measurement(
@@ -543,7 +575,7 @@ impl Pica {
         Some(measurements)
     }
 
-    pub fn ranging(&mut self, device_handle: Handle, session_id: u32) {
+    pub(super) fn ranging(&mut self, device_handle: Handle, session_id: u32) {
         tracing::debug!("[{device_handle}] Ranging event");
         tracing::debug!("  session_id={session_id}");
 

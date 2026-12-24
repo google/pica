@@ -16,16 +16,23 @@
 
 /// UCI packet parser and serializer.
 pub mod uci {
-    #![allow(clippy::all)]
-    #![allow(clippy::pedantic)]
-    #![allow(clippy::indexing_slicing, clippy::unwrap_used)]
-    #![allow(non_upper_case_globals)]
-    #![allow(non_camel_case_types)]
-    #![allow(non_snake_case)]
-    #![allow(unused)]
-    #![allow(missing_docs)]
+    #[allow(
+        clippy::all,
+        clippy::pedantic,
+        clippy::indexing_slicing,
+        clippy::unwrap_used,
+        non_upper_case_globals,
+        non_camel_case_types,
+        non_snake_case,
+        unused,
+        missing_docs,
+        reason = "pdl-compiler generated code"
+    )]
+    mod generated {
+        include!(concat!(env!("OUT_DIR"), "/uci_packets.rs"));
+    }
 
-    include!(concat!(env!("OUT_DIR"), "/uci_packets.rs"));
+    pub use generated::*;
 
     impl ControlPacket {
         /// Returns `true` if this is a core `DEVICE_RESET` packet.
@@ -61,6 +68,7 @@ pub mod uci {
     pub async fn read(
         mut socket: tokio::net::tcp::OwnedReadHalf,
     ) -> Option<(Vec<u8>, tokio::net::tcp::OwnedReadHalf)> {
+        use pdl_runtime::Packet;
         use tokio::io::AsyncReadExt;
 
         let mut packet = vec![0; HEADER_SIZE];
@@ -103,10 +111,10 @@ pub mod uci {
     pub async fn write(
         mut socket: tokio::net::tcp::OwnedWriteHalf,
         packet: Vec<u8>,
-    ) -> Result<tokio::net::tcp::OwnedWriteHalf, ()> {
+    ) -> std::io::Result<tokio::net::tcp::OwnedWriteHalf> {
         use tokio::io::AsyncWriteExt;
 
-        socket.write_all(&packet).await.map_err(|_| ())?;
+        socket.write_all(&packet).await?;
 
         Ok(socket)
     }

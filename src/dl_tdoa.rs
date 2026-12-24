@@ -376,22 +376,36 @@ impl Device {
         Ok(session)
     }
 
+    fn update_dl_tdoa_ranging_rounds<T>(
+        &mut self,
+        session_token: u32,
+        expected_role: uci::DeviceRole,
+        rounds: Vec<T>,
+        apply: impl FnOnce(&mut Session, Vec<T>),
+    ) -> uci::Status {
+        match self.configured_dl_tdoa_session_mut(session_token, expected_role) {
+            Ok(_) if rounds.is_empty() => uci::Status::InvalidParam,
+            Ok(_) if rounds.len() > MAX_ACTIVE_RANGING_ROUNDS => {
+                uci::Status::ErrorNumberOfActiveRangingRoundsExceeded
+            }
+            Ok(session) => {
+                apply(session, rounds);
+                uci::Status::Ok
+            }
+            Err(status) => status,
+        }
+    }
+
     pub fn session_update_dt_tag_ranging_rounds(
         &mut self,
         cmd: SessionUpdateDtTagRangingRoundsCmd,
     ) -> SessionUpdateDtTagRangingRoundsRsp {
-        let status =
-            match self.configured_dl_tdoa_session_mut(cmd.session_token, uci::DeviceRole::DtTag) {
-                Ok(_) if cmd.ranging_round_indexes.is_empty() => uci::Status::InvalidParam,
-                Ok(_) if cmd.ranging_round_indexes.len() > MAX_ACTIVE_RANGING_ROUNDS => {
-                    uci::Status::ErrorNumberOfActiveRangingRoundsExceeded
-                }
-                Ok(session) => {
-                    session.set_dt_tag_ranging_rounds(cmd.ranging_round_indexes);
-                    uci::Status::Ok
-                }
-                Err(status) => status,
-            };
+        let status = self.update_dl_tdoa_ranging_rounds(
+            cmd.session_token,
+            uci::DeviceRole::DtTag,
+            cmd.ranging_round_indexes,
+            Session::set_dt_tag_ranging_rounds,
+        );
         SessionUpdateDtTagRangingRoundsRsp {
             status,
             ranging_round_indexes: Vec::new(),
@@ -402,19 +416,12 @@ impl Device {
         &mut self,
         cmd: SessionUpdateDtAnchorRangingRoundsCmd,
     ) -> SessionUpdateDtAnchorRangingRoundsRsp {
-        let status = match self
-            .configured_dl_tdoa_session_mut(cmd.session_token, uci::DeviceRole::DtAnchor)
-        {
-            Ok(_) if cmd.ranging_rounds.is_empty() => uci::Status::InvalidParam,
-            Ok(_) if cmd.ranging_rounds.len() > MAX_ACTIVE_RANGING_ROUNDS => {
-                uci::Status::ErrorNumberOfActiveRangingRoundsExceeded
-            }
-            Ok(session) => {
-                session.set_dt_anchor_ranging_rounds(cmd.ranging_rounds);
-                uci::Status::Ok
-            }
-            Err(status) => status,
-        };
+        let status = self.update_dl_tdoa_ranging_rounds(
+            cmd.session_token,
+            uci::DeviceRole::DtAnchor,
+            cmd.ranging_rounds,
+            Session::set_dt_anchor_ranging_rounds,
+        );
         SessionUpdateDtAnchorRangingRoundsRsp {
             status,
             ranging_round_indexes: Vec::new(),
@@ -711,7 +718,7 @@ impl Pica {
             .collect()
     }
 
-    pub fn dl_tdoa_ranging(&mut self, device_handle: Handle, session_id: u32) {
+    pub(super) fn dl_tdoa_ranging(&mut self, device_handle: Handle, session_id: u32) {
         let Some(session) = self
             .get_device(device_handle)
             .and_then(|d| d.session(session_id))

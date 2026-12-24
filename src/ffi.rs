@@ -19,7 +19,10 @@
 //! A [`Pica`] instance is not internally synchronized. All `pica_*` calls on a
 //! given instance must be made from a single thread or externally serialized.
 
-#![allow(unsafe_code)]
+#![allow(
+    unsafe_code,
+    reason = "C FFI boundary requires raw pointer dereferencing and extern C callbacks"
+)]
 
 use std::ffi::c_void;
 use std::ptr;
@@ -54,11 +57,16 @@ struct FfiRangingEstimator {
 // SAFETY: The callback and context are only invoked synchronously during `pica_*` calls on that
 // `Pica` instance, access to which must be single-threaded or externally serialized.
 unsafe impl Send for FfiRangingEstimator {}
+// SAFETY: Same single-threaded or externally serialized access contract as `Send` above; no
+// concurrent calls to `estimate` occur on the same `Pica` instance.
 unsafe impl Sync for FfiRangingEstimator {}
 
 impl RangingEstimator for FfiRangingEstimator {
     fn estimate(&self, left: &Handle, right: &Handle) -> Option<RangingMeasurement> {
         let mut measurement = RangingMeasurement::default();
+        // SAFETY: `pica_new` requires `callback` and `context` to remain valid for the lifetime
+        // of the `Pica` instance and not unwind or re-enter `pica_*`; `&mut measurement` is
+        // valid, aligned, and writable for the duration of the synchronous call.
         let success = unsafe { (self.callback)(self.context, *left, *right, &mut measurement) };
         success.then_some(measurement)
     }
@@ -95,6 +103,8 @@ pub unsafe extern "C" fn pica_new(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pica_free(pica: *mut Pica) {
     if !pica.is_null() {
+        // SAFETY: `pica` is checked non-null above; caller guarantees it came from `pica_new` and
+        // has not been freed.
         unsafe {
             drop(Box::from_raw(pica));
         }
@@ -114,6 +124,8 @@ pub unsafe extern "C" fn pica_add_device(pica: *mut Pica, out_handle: *mut Handl
     if pica.is_null() || out_handle.is_null() {
         return false;
     }
+    // SAFETY: Both pointers are checked non-null above; caller guarantees `pica` points to an
+    // initialized `Pica` and `out_handle` is valid, aligned, and writable.
     unsafe {
         *out_handle = (*pica).add_device();
     }
@@ -130,6 +142,8 @@ pub unsafe extern "C" fn pica_remove_device(pica: *mut Pica, handle: Handle) -> 
     if pica.is_null() {
         return false;
     }
+    // SAFETY: `pica` is checked non-null above; caller guarantees it points to an initialized
+    // `Pica`.
     unsafe { (*pica).remove_device(handle) }
 }
 
@@ -155,13 +169,21 @@ pub unsafe extern "C" fn pica_create_anchor(
         return false;
     }
     let mac = match mac_address_len {
+        // SAFETY: `mac_address` is checked non-null and `mac_address_len == 2`; caller guarantees
+        // at least 2 readable bytes, and `[u8; 2]` has alignment 1.
         2 => MacAddress::Short(unsafe { *mac_address.cast::<[u8; 2]>() }),
+        // SAFETY: `mac_address` is checked non-null and `mac_address_len == 8`; caller guarantees
+        // at least 8 readable bytes, and `[u8; 8]` has alignment 1.
         8 => MacAddress::Extended(unsafe { *mac_address.cast::<[u8; 8]>() }),
         _ => return false,
     };
+    // SAFETY: `pica` is checked non-null above; caller guarantees it points to an initialized
+    // `Pica`.
     let pica = unsafe { &mut *pica };
     match pica.create_anchor(mac) {
         Ok(handle) => {
+            // SAFETY: `out_handle` is checked non-null above; caller guarantees it is valid,
+            // aligned, and writable.
             unsafe {
                 *out_handle = handle;
             }
@@ -181,6 +203,8 @@ pub unsafe extern "C" fn pica_destroy_anchor(pica: *mut Pica, handle: Handle) ->
     if pica.is_null() {
         return false;
     }
+    // SAFETY: `pica` is checked non-null above; caller guarantees it points to an initialized
+    // `Pica`.
     unsafe { (*pica).destroy_anchor(handle) }
 }
 
@@ -191,8 +215,9 @@ pub unsafe extern "C" fn pica_destroy_anchor(pica: *mut Pica, handle: Handle) ->
 ///
 /// # Safety
 ///
-/// If non-null, `pica` and `data` must be valid pointers, and `data` must point to at least
-/// `data_len` readable bytes.
+/// If non-null, `pica` and `data` must be valid pointers, `data` must point to at least
+/// `data_len` readable bytes that do not overlap memory owned by `pica`, and the buffer must not
+/// be mutated for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pica_handle_packet(
     pica: *mut Pica,
@@ -203,7 +228,12 @@ pub unsafe extern "C" fn pica_handle_packet(
     if pica.is_null() || data.is_null() || data_len == 0 || data_len > isize::MAX as usize {
         return;
     }
+    // SAFETY: `pica` is checked non-null above; caller guarantees it points to an initialized
+    // `Pica`.
     let pica = unsafe { &mut *pica };
+    // SAFETY: `data` is checked non-null and `0 < data_len <= isize::MAX`; caller guarantees
+    // `data` points to `data_len` readable bytes disjoint from `pica`'s memory and immutable for
+    // the duration of this call.
     let slice = unsafe { slice::from_raw_parts(data, data_len) };
     pica.handle_packet(handle, slice, Instant::now());
 }
@@ -221,6 +251,8 @@ pub unsafe extern "C" fn pica_next_tick_ms(pica: *const Pica) -> i64 {
     if pica.is_null() {
         return -1;
     }
+    // SAFETY: `pica` is checked non-null above; caller guarantees it points to an initialized
+    // `Pica`.
     let pica = unsafe { &*pica };
     match pica
         .next_deadline()
@@ -243,6 +275,8 @@ pub unsafe extern "C" fn pica_next_tick_ms(pica: *const Pica) -> i64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pica_tick(pica: *mut Pica) {
     if !pica.is_null() {
+        // SAFETY: `pica` is checked non-null above; caller guarantees it points to an initialized
+        // `Pica`.
         unsafe {
             (*pica).tick(Instant::now());
         }
@@ -260,8 +294,9 @@ pub unsafe extern "C" fn pica_tick(pica: *mut Pica) {
 ///
 /// # Safety
 ///
-/// If non-null, `pica`, `out_handle`, and `buf` must be valid pointers, and `buf` must point to a
-/// writable buffer of at least `buf_len` bytes.
+/// If non-null, `pica`, `out_handle`, and `buf` must be valid pointers, `buf` must point to a
+/// writable buffer of at least `buf_len` bytes, and neither `out_handle` nor `buf` may overlap
+/// memory owned by `pica`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pica_pop_packet(
     pica: *mut Pica,
@@ -272,6 +307,8 @@ pub unsafe extern "C" fn pica_pop_packet(
     if pica.is_null() || out_handle.is_null() || buf.is_null() {
         return ERR_INVALID_ARG;
     }
+    // SAFETY: `pica` is checked non-null above; caller guarantees it points to an initialized
+    // `Pica`.
     let pica = unsafe { &mut *pica };
     let Some(&(handle, ref packet)) = pica.tx_queue.front() else {
         return 0;
@@ -280,6 +317,9 @@ pub unsafe extern "C" fn pica_pop_packet(
         return ERR_BUFFER_TOO_SMALL;
     }
     let len = packet.len() as isize;
+    // SAFETY: `out_handle` and `buf` are checked non-null above; caller guarantees `out_handle`
+    // is valid, aligned, and writable, `buf` points to at least `buf_len >= packet.len()`
+    // writable bytes, and neither overlaps memory owned by `pica`.
     unsafe {
         *out_handle = handle;
         ptr::copy_nonoverlapping(packet.as_ptr(), buf, packet.len());

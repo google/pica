@@ -345,7 +345,7 @@ impl Device {
 }
 
 impl Pica {
-    pub fn resolve_data_transfer_peers(
+    pub(super) fn resolve_data_transfer_peers(
         &self,
         device_handle: Handle,
         session_id: u32,
