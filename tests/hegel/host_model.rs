@@ -37,7 +37,7 @@ use pica::packets::uci::{
     SessionUpdateControllerMulticastListCmdPayload, SessionUpdateControllerMulticastListRsp,
     SessionUpdateDtAnchorRangingRoundsCmd, SessionUpdateDtAnchorRangingRoundsRsp,
     SessionUpdateDtTagRangingRoundsCmd, SessionUpdateDtTagRangingRoundsRsp, Status,
-    UpdateMulticastListAction,
+    SuspendRangingRounds, UpdateMulticastListAction,
 };
 use pica::{AlreadyExists, Handle, MacAddress, Pica, RangingMeasurement};
 
@@ -70,13 +70,20 @@ enum SessionKind {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DataExpectation {
+    DeliverToPeer,
+    BroadcastRejected,
+    BestEffort,
+}
+
 #[derive(Clone)]
 struct PendingDataTransfer {
     seq_num: u16,
     payload: Vec<u8>,
     src_mac: MacAddress,
     peer_handle: Handle,
-    expect_delivery: bool,
+    expectation: DataExpectation,
 }
 
 struct HostModel {
@@ -90,6 +97,7 @@ struct HostModel {
     active_anchors: BTreeMap<Handle, MacAddress>,
     seen_handles: BTreeSet<Handle>,
     sessions: BTreeMap<(Handle, u32), SessionKind>,
+    suspended_sessions: BTreeSet<(Handle, u32)>,
     in_flight_data: BTreeMap<(Handle, u32), PendingDataTransfer>,
     last_timestamp: BTreeMap<Handle, u64>,
     next_mac_suffix: u16,
@@ -109,6 +117,7 @@ impl HostModel {
             active_anchors: BTreeMap::new(),
             seen_handles: BTreeSet::new(),
             sessions: BTreeMap::new(),
+            suspended_sessions: BTreeSet::new(),
             in_flight_data: BTreeMap::new(),
             last_timestamp: BTreeMap::new(),
             next_mac_suffix: 1,
@@ -191,6 +200,7 @@ impl HostModel {
 
     fn cleanup_device_sessions(&mut self, handle: Handle) {
         self.sessions.retain(|&(h, _), _| h != handle);
+        self.suspended_sessions.retain(|&(h, _)| h != handle);
         self.in_flight_data.retain(|&(h, _), _| h != handle);
         self.last_timestamp.remove(&handle);
     }
@@ -199,6 +209,8 @@ impl HostModel {
         let monitor = &self.monitor;
         self.sessions
             .retain(|&(h, sid), _| monitor.has_session(h, sid));
+        self.suspended_sessions
+            .retain(|&(h, sid)| monitor.has_session(h, sid));
         self.in_flight_data.retain(|&(h, sid), _| {
             monitor
                 .device(h)
@@ -640,21 +652,32 @@ impl HostModel {
         let SessionKind::Twr {
             is_controller,
             session_type,
+            mac_mode,
+            multi_node,
             local_mac,
             controlees,
             controlee_len,
             peer_handle,
+            peer_mac,
             ..
         } = kind
         else {
             return;
         };
 
-        let dst_mac = controlees
-            .get(..controlee_len)
-            .and_then(|slice| slice.first())
-            .and_then(|m| *m)
-            .unwrap_or(MacAddress::Short([0x01, 0x02]));
+        let use_broadcast = tc.draw(gs::booleans());
+        let dst_mac = if use_broadcast {
+            match mac_mode {
+                MacAddressMode::Mode2 => MacAddress::Extended([0xFF; 8]),
+                _ => MacAddress::Short([0xFF, 0xFF]),
+            }
+        } else {
+            controlees
+                .get(..controlee_len)
+                .and_then(|slice| slice.first())
+                .and_then(|m| *m)
+                .unwrap_or(MacAddress::Short([0x01, 0x02]))
+        };
         let seq_num = tc.draw(gs::integers::<u16>());
         let payload_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(1200));
         let seed = tc.draw(gs::integers::<u8>());
@@ -698,6 +721,13 @@ impl HostModel {
             );
         }
 
+        let broadcast_allowed = is_controller && multi_node == MultiNodeMode::OneToMany;
+        let peer_listed = controlees
+            .get(..controlee_len)
+            .unwrap_or(&[])
+            .iter()
+            .flatten()
+            .any(|&m| m == peer_mac);
         let peer_ready = self
             .monitor
             .device(peer_handle)
@@ -711,6 +741,19 @@ impl HostModel {
                     ..
                 }) if *peer_is_controller != is_controller && *back_peer == handle
             );
+        let expectation = if use_broadcast && !broadcast_allowed {
+            DataExpectation::BroadcastRejected
+        } else if peer_ready
+            && (if use_broadcast {
+                peer_listed
+            } else {
+                dst_mac == peer_mac
+            })
+        {
+            DataExpectation::DeliverToPeer
+        } else {
+            DataExpectation::BestEffort
+        };
         self.in_flight_data.insert(
             (handle, session_id),
             PendingDataTransfer {
@@ -718,7 +761,7 @@ impl HostModel {
                 payload,
                 src_mac: local_mac,
                 peer_handle,
-                expect_delivery: peer_ready,
+                expectation,
             },
         );
     }
@@ -1321,39 +1364,70 @@ impl HostModel {
     fn reconfigure_or_query(&mut self, tc: TestCase) {
         let handle = *tc.draw(self.devices.values_reusable());
         let active_ids = self.monitor.active_session_ids(handle);
-        if let Some(&session_id) = active_ids.first() {
-            if tc.draw(gs::booleans()) {
-                let stride = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
-                let pkts = self.monitor.send_control(
-                    &mut self.pica,
-                    handle,
-                    SessionSetAppConfigCmd {
-                        session_token: session_id,
-                        tlvs: vec![AppConfigTlv {
-                            cfg_id: AppConfigTlvType::BlockStrideLength,
-                            v: vec![stride],
-                        }],
-                    },
-                    self.now,
-                );
-                let rsp: SessionSetAppConfigRsp = UciMonitor::decode_response(&pkts, handle);
-                assert_eq!(rsp.status, Status::Ok);
-            } else {
-                // AoaResultReq is immutable while ACTIVE.
-                let pkts = self.monitor.send_control(
-                    &mut self.pica,
-                    handle,
-                    SessionSetAppConfigCmd {
-                        session_token: session_id,
-                        tlvs: vec![AppConfigTlv {
-                            cfg_id: AppConfigTlvType::AoaResultReq,
-                            v: vec![uci::AoaResultReq::AoaDisabled as u8],
-                        }],
-                    },
-                    self.now,
-                );
-                let rsp: SessionSetAppConfigRsp = UciMonitor::decode_response(&pkts, handle);
-                assert_eq!(rsp.status, Status::ErrorSessionActive);
+        if !active_ids.is_empty() {
+            let session_id = tc.draw(gs::sampled_from(active_ids));
+            match tc.draw(gs::integers::<u8>().max_value(2)) {
+                0 => {
+                    let stride = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+                    let pkts = self.monitor.send_control(
+                        &mut self.pica,
+                        handle,
+                        SessionSetAppConfigCmd {
+                            session_token: session_id,
+                            tlvs: vec![AppConfigTlv {
+                                cfg_id: AppConfigTlvType::BlockStrideLength,
+                                v: vec![stride],
+                            }],
+                        },
+                        self.now,
+                    );
+                    let rsp: SessionSetAppConfigRsp = UciMonitor::decode_response(&pkts, handle);
+                    assert_eq!(rsp.status, Status::Ok);
+                }
+                1 => {
+                    let next_suspend = !self.suspended_sessions.contains(&(handle, session_id));
+                    let suspend_val = if next_suspend {
+                        SuspendRangingRounds::Enable
+                    } else {
+                        SuspendRangingRounds::Disable
+                    };
+                    let pkts = self.monitor.send_control(
+                        &mut self.pica,
+                        handle,
+                        SessionSetAppConfigCmd {
+                            session_token: session_id,
+                            tlvs: vec![AppConfigTlv {
+                                cfg_id: AppConfigTlvType::SuspendRangingRounds,
+                                v: vec![suspend_val as u8],
+                            }],
+                        },
+                        self.now,
+                    );
+                    let rsp: SessionSetAppConfigRsp = UciMonitor::decode_response(&pkts, handle);
+                    assert_eq!(rsp.status, Status::Ok);
+                    if next_suspend {
+                        self.suspended_sessions.insert((handle, session_id));
+                    } else {
+                        self.suspended_sessions.remove(&(handle, session_id));
+                    }
+                }
+                _ => {
+                    // AoaResultReq is immutable while ACTIVE.
+                    let pkts = self.monitor.send_control(
+                        &mut self.pica,
+                        handle,
+                        SessionSetAppConfigCmd {
+                            session_token: session_id,
+                            tlvs: vec![AppConfigTlv {
+                                cfg_id: AppConfigTlvType::AoaResultReq,
+                                v: vec![uci::AoaResultReq::AoaDisabled as u8],
+                            }],
+                        },
+                        self.now,
+                    );
+                    let rsp: SessionSetAppConfigRsp = UciMonitor::decode_response(&pkts, handle);
+                    assert_eq!(rsp.status, Status::ErrorSessionActive);
+                }
             }
             // CoreSetConfig is rejected while device is ACTIVE.
             let core_pkts = self.monitor.send_control(
@@ -1781,6 +1855,54 @@ impl HostModel {
         }
     }
 
+    #[rule(weight = 0.5)]
+    fn send_data_on_idle_session(&mut self, tc: TestCase) {
+        self.sync_session_presence();
+        let handle = *tc.draw(self.devices.values_reusable());
+        let idle_sessions: Vec<(u32, SessionType)> = self
+            .sessions
+            .iter()
+            .filter_map(|(&(h, sid), &kind)| {
+                if h != handle {
+                    return None;
+                }
+                let is_idle = self
+                    .monitor
+                    .device(h)
+                    .and_then(|d| d.sessions.get(&sid))
+                    .is_some_and(|s| s.state == SessionState::SessionStateIdle);
+                if !is_idle {
+                    return None;
+                }
+                let session_type = match kind {
+                    SessionKind::Twr { session_type, .. } => session_type,
+                    SessionKind::DlTdoaTag => SessionType::FiraRangingSession,
+                    SessionKind::CccOrAliro { .. } => SessionType::Ccc,
+                };
+                Some((sid, session_type))
+            })
+            .collect();
+        tc.assume(!idle_sessions.is_empty());
+
+        let (sid, session_type) = tc.draw(gs::sampled_from(idle_sessions));
+        let fragments = encode_data_snd_fragments(sid, 0x1234, 1, vec![0xAB]);
+        if let Some(first_frag) = fragments.first() {
+            self.pica.handle_packet(handle, first_frag, self.now);
+            let drained = self.monitor.observe_drain(&mut self.pica);
+            let status_ntf: uci::SessionDataTransferStatusNtf =
+                UciMonitor::decode_response(&drained, handle);
+            let expected = if matches!(
+                session_type,
+                SessionType::FiraRangingAndInBandDataSession | SessionType::FiraDataTransferSession
+            ) {
+                DataTransferNtfStatusCode::UciDataTransferStatusErrorRejected
+            } else {
+                DataTransferNtfStatusCode::UciDataTransferStatusSessionTypeNotSupported
+            };
+            assert_eq!(status_ntf.status, expected);
+        }
+    }
+
     #[rule(weight = 2.0)]
     fn advance_clock(&mut self, tc: TestCase) {
         let jump_to_deadline = tc.draw(gs::booleans());
@@ -1798,6 +1920,10 @@ impl HostModel {
             if let Some((token, is_dl_tdoa)) = UciMonitor::session_info_ntf(bytes)
                 && let Some(kind) = self.sessions.get(&(handle, token)).copied()
             {
+                assert!(
+                    !self.suspended_sessions.contains(&(handle, token)),
+                    "SessionInfoNtf emitted while session {token} on handle {handle} is suspended"
+                );
                 match kind {
                     SessionKind::DlTdoaTag => {
                         assert!(
@@ -1847,6 +1973,7 @@ impl HostModel {
                             && let Some(expected_range) = live_expected
                             && max_measurements == 0
                             && allowed.contains(&peer_mac)
+                            && !self.suspended_sessions.contains(&(peer_handle, token))
                             && self
                                 .monitor
                                 .device(peer_handle)
@@ -1884,6 +2011,7 @@ impl HostModel {
                         }
                         if is_initiator
                             && let Some(peer) = peer_handle
+                            && !self.suspended_sessions.contains(&(peer, token))
                             && let Some(expected_local) = self.estimator.get(handle, peer)
                             && self.estimator.get(peer, handle).is_some()
                             && self
@@ -1925,13 +2053,24 @@ impl HostModel {
                     }
                 }
             } else if let Some(rcv) = UciMonitor::decode_data_rcv(bytes) {
+                let rejected_match = self.in_flight_data.iter().any(|(key, pending)| {
+                    key.1 == rcv.session_handle
+                        && pending.expectation == DataExpectation::BroadcastRejected
+                        && u64::from(pending.src_mac) == rcv.source_address
+                        && pending.seq_num == rcv.data_sequence_number
+                });
+                assert!(
+                    !rejected_match,
+                    "DataMessageRcv delivered for rejected broadcast on session {}",
+                    rcv.session_handle
+                );
                 let sender_match = self
                     .in_flight_data
                     .iter()
                     .find(|(key, pending)| {
                         key.1 == rcv.session_handle
                             && pending.peer_handle == handle
-                            && pending.expect_delivery
+                            && pending.expectation == DataExpectation::DeliverToPeer
                             && u64::from(pending.src_mac) == rcv.source_address
                     })
                     .map(|(&k, _)| k);
@@ -1947,12 +2086,21 @@ impl HostModel {
                     .remove(&(handle, status_ntf.session_token))
             {
                 assert_eq!(status_ntf.uci_sequence_number, pending.seq_num);
-                if pending.expect_delivery {
-                    assert!(matches!(
-                        status_ntf.status,
-                        DataTransferNtfStatusCode::UciDataTransferStatusOk
-                            | DataTransferNtfStatusCode::UciDataTransferStatusErrorDataTransfer
-                    ));
+                match pending.expectation {
+                    DataExpectation::BroadcastRejected => {
+                        assert_eq!(
+                            status_ntf.status,
+                            DataTransferNtfStatusCode::UciDataTransferStatusErrorDataTransfer
+                        );
+                    }
+                    DataExpectation::DeliverToPeer => {
+                        assert!(matches!(
+                            status_ntf.status,
+                            DataTransferNtfStatusCode::UciDataTransferStatusOk
+                                | DataTransferNtfStatusCode::UciDataTransferStatusErrorDataTransfer
+                        ));
+                    }
+                    DataExpectation::BestEffort => {}
                 }
             }
         }

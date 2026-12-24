@@ -12,15 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use pdl_runtime::Packet;
 use pica::packets::uci::{
-    self, COMMON_HEADER_SIZE, CommonPacketHeader, ControlPacket, ControlPacketChild,
-    CorePacketChild, DataMessageRcv, DeviceState, GroupId, HEADER_SIZE,
-    MAX_CTRL_PACKET_PAYLOAD_SIZE, MAX_DATA_PACKET_PAYLOAD_SIZE, MessageType, PacketBoundaryFlag,
-    ReasonCode, SessionConfigPacketChild, SessionControlPacketChild, SessionDataTransferStatusNtf,
+    self, AppConfigTlvType, COMMON_HEADER_SIZE, CommonPacketHeader, ConfigParameterId,
+    ControlPacket, ControlPacketChild, CorePacketChild, CreditAvailability, DataMessageRcv,
+    DeviceState, GroupId, HEADER_SIZE, MAX_CTRL_PACKET_PAYLOAD_SIZE, MAX_DATA_PACKET_PAYLOAD_SIZE,
+    MessageType, PacketBoundaryFlag, RangingMeasurementType, RangingRoundUsage, ReasonCode,
+    SessionConfigPacketChild, SessionControlPacketChild, SessionDataTransferStatusNtf,
     SessionInfoNtfChild, SessionState, SessionUpdateControllerMulticastListNtf, Status,
 };
 use pica::{Handle, MacAddress, Pica, UciPacket};
@@ -33,6 +34,8 @@ pub struct ObservedSession {
     pub last_sequence_number: Option<u32>,
     pub max_measurements: u16,
     pub ranging_reports: u16,
+    pub ranging_round_usage: Option<RangingRoundUsage>,
+    pub credit_available: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -116,6 +119,26 @@ impl UciMonitor {
         let sent_gid = sent_ctrl.gid;
         let sent_oid = sent_ctrl.payload.first().copied().unwrap_or(0);
         let is_reset_cmd = sent_ctrl.is_core_device_reset_cmd();
+        let sent_core_cfg_ids: Option<HashSet<ConfigParameterId>> =
+            uci::CoreSetConfigCmd::decode_full(&raw)
+                .ok()
+                .map(|c| c.parameters.into_iter().map(|p| p.id).collect());
+        let sent_app_cfg: Option<(u32, HashSet<AppConfigTlvType>, Option<RangingRoundUsage>)> =
+            uci::SessionSetAppConfigCmd::decode_full(&raw)
+                .ok()
+                .map(|c| {
+                    let rru = c.tlvs.iter().find_map(|t| {
+                        (t.cfg_id == AppConfigTlvType::RangingRoundUsage)
+                            .then(|| {
+                                t.v.first()
+                                    .copied()
+                                    .and_then(|b| RangingRoundUsage::try_from(b).ok())
+                            })
+                            .flatten()
+                    });
+                    let ids = c.tlvs.into_iter().map(|t| t.cfg_id).collect();
+                    (c.session_token, ids, rru)
+                });
 
         for frag in encode_control_fragments(&sent_ctrl, MAX_CTRL_PACKET_PAYLOAD_SIZE) {
             pica.handle_packet(handle, &frag, now);
@@ -141,6 +164,64 @@ impl UciMonitor {
                         dev.is_reset = true;
                         dev.device_state = None;
                         dev.sessions.clear();
+                    }
+                    if let Some(ref sent_ids) = sent_core_cfg_ids
+                        && let Ok(rsp) = uci::CoreSetConfigRsp::decode_full(bytes)
+                    {
+                        match rsp.status {
+                            Status::Ok => assert!(
+                                rsp.parameters.is_empty(),
+                                "CoreSetConfigRsp OK must omit error list"
+                            ),
+                            Status::InvalidParam => {
+                                assert!(
+                                    !rsp.parameters.is_empty(),
+                                    "CoreSetConfigRsp InvalidParam must list failing parameters"
+                                );
+                                for p in &rsp.parameters {
+                                    assert!(
+                                        sent_ids.contains(&p.id),
+                                        "CoreSetConfigRsp reported parameter {:?} not in command",
+                                        p.id
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some((token, ref sent_ids, rru)) = sent_app_cfg
+                        && let Ok(rsp) = uci::SessionSetAppConfigRsp::decode_full(bytes)
+                    {
+                        match rsp.status {
+                            Status::Ok => {
+                                assert!(
+                                    rsp.cfg_status.is_empty(),
+                                    "SessionSetAppConfigRsp OK must omit cfg_status"
+                                );
+                                if let Some(rru) = rru
+                                    && let Some(sess) = self
+                                        .devices
+                                        .get_mut(&handle)
+                                        .and_then(|d| d.sessions.get_mut(&token))
+                                {
+                                    sess.ranging_round_usage = Some(rru);
+                                }
+                            }
+                            Status::InvalidParam => {
+                                assert!(
+                                    !rsp.cfg_status.is_empty(),
+                                    "SessionSetAppConfigRsp InvalidParam must list failing TLVs"
+                                );
+                                for s in &rsp.cfg_status {
+                                    assert!(
+                                        sent_ids.contains(&s.cfg_id),
+                                        "SessionSetAppConfigRsp reported TLV {:?} not in command",
+                                        s.cfg_id
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 if let Ok(ControlPacketChild::CorePacket(core)) = ctrl.specialize()
@@ -342,6 +423,7 @@ impl UciMonitor {
                 Ok(SessionControlPacketChild::SessionInfoNtf(ntf)) => {
                     let token = ntf.session_token;
                     let seq = ntf.sequence_number;
+                    let meas_type = ntf.ranging_measurement_type;
                     let _ = ntf.specialize().expect("valid SessionInfoNtf subtype");
                     let sess = dev
                         .sessions
@@ -352,6 +434,26 @@ impl UciMonitor {
                         SessionState::SessionStateActive,
                         "SessionInfoNtf emitted for non-active session {token}"
                     );
+                    if let Some(rru) = sess.ranging_round_usage {
+                        let expected_type = match rru {
+                            RangingRoundUsage::OneWayRangingDlTdoa => {
+                                RangingMeasurementType::DlTdoa
+                            }
+                            RangingRoundUsage::OwrAoaMeasurement => RangingMeasurementType::OwrAoa,
+                            RangingRoundUsage::SsTwrDeferredMode
+                            | RangingRoundUsage::DsTwrDeferredMode
+                            | RangingRoundUsage::SsTwrNonDeferredMode
+                            | RangingRoundUsage::DsTwrNonDeferredMode
+                            | RangingRoundUsage::EssTwrNonDeferred
+                            | RangingRoundUsage::AdsTwrNonDeferred => {
+                                RangingMeasurementType::TwoWay
+                            }
+                        };
+                        assert_eq!(
+                            meas_type, expected_type,
+                            "SessionInfoNtf measurement type {meas_type:?} did not match {rru:?}"
+                        );
+                    }
                     if let Some(prev_seq) = sess.last_sequence_number {
                         assert_eq!(
                             seq,
@@ -375,6 +477,18 @@ impl UciMonitor {
                         "SessionDataCreditNtf for unknown session {}",
                         ntf.session_token
                     );
+                    if let Some(sess) = dev.sessions.get_mut(&ntf.session_token) {
+                        if ntf.credit_availability == CreditAvailability::CreditNotAvailable {
+                            assert!(
+                                sess.credit_available,
+                                "duplicate CreditNotAvailable on session {}",
+                                ntf.session_token
+                            );
+                            sess.credit_available = false;
+                        } else {
+                            sess.credit_available = true;
+                        }
+                    }
                 }
                 Ok(SessionControlPacketChild::SessionDataTransferStatusNtf(ntf)) => {
                     assert!(
@@ -542,10 +656,13 @@ impl UciMonitor {
                 last_sequence_number: None,
                 max_measurements: 0,
                 ranging_reports: 0,
+                ranging_round_usage: None,
+                credit_available: true,
             });
             sess.state = next_state;
             if next_state == SessionStateIdle {
                 sess.ranging_reports = 0;
+                sess.credit_available = true;
             }
         }
     }
