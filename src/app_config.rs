@@ -38,16 +38,6 @@ pub enum AppConfigError {
     UnsupportedParameter(uci::AppConfigTlvType),
 }
 
-/// [UCI] 8.3 Application Configuration Parameters.
-/// Sub-session Key provided for Provisioned STS for Responder specific Key mode
-/// (STS_CONFIG equal to 0x04).
-#[derive(Clone, PartialEq, Eq)]
-pub enum SubSessionKey {
-    None,
-    Short([u8; 16]),
-    Extended([u8; 32]),
-}
-
 const DEFAULT_STS_CONFIG: uci::StsConfig = uci::StsConfig::Static;
 const DEFAULT_CHANNEL_NUMBER: uci::ChannelNumber = uci::ChannelNumber::ChannelNumber9;
 const DEFAULT_NUMBER_OF_CONTROLEES: u8 = 1;
