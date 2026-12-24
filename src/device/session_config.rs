@@ -19,6 +19,7 @@ use pdl_runtime::Packet;
 
 use crate::{
     MacAddress,
+    app_config::AppConfig,
     packets::uci::{self, *},
     session::Session,
 };
@@ -143,35 +144,13 @@ impl Device {
             .into();
         };
 
-        if !session.is_supported_session_type() {
-            return SessionSetAppConfigRsp {
-                status: uci::Status::Rejected,
-                cfg_status: vec![],
-            }
-            .into();
-        }
-
-        if session.state == SessionState::SessionStateActive {
-            const IMMUTABLE_PARAMETERS: &[AppConfigTlvType] = &[AppConfigTlvType::AoaResultReq];
-            if cmd
-                .tlvs
-                .iter()
-                .any(|cfg| IMMUTABLE_PARAMETERS.contains(&cfg.cfg_id))
-            {
-                return SessionSetAppConfigRsp {
-                    status: uci::Status::ErrorSessionActive,
-                    cfg_status: vec![],
-                }
-                .into();
-            }
-        }
-
-        if !matches!(
+        let valid_state = matches!(
             session.state,
             SessionState::SessionStateInit
                 | SessionState::SessionStateIdle
                 | SessionState::SessionStateActive
-        ) {
+        );
+        if !session.is_supported_session_type() || !valid_state {
             return SessionSetAppConfigRsp {
                 status: uci::Status::Rejected,
                 cfg_status: Vec::new(),
@@ -179,119 +158,63 @@ impl Device {
             .into();
         }
 
-        let mut app_config = session.app_config.clone();
-        let mut invalid_parameters = vec![];
-        let resets_ccc_sts = cmd
-            .tlvs
-            .iter()
-            .any(|cfg| cfg.cfg_id == AppConfigTlvType::StsIndex);
-        let has_near = cmd
-            .tlvs
-            .iter()
-            .any(|cfg| cfg.cfg_id == AppConfigTlvType::NearProximityConfig);
-        let has_far = cmd
-            .tlvs
-            .iter()
-            .any(|cfg| cfg.cfg_id == AppConfigTlvType::FarProximityConfig);
-        let has_ranging_duration = cmd
-            .tlvs
-            .iter()
-            .any(|cfg| cfg.cfg_id == AppConfigTlvType::RangingDuration);
-        // Defer DeviceMacAddress and DstMacAddress so MacAddressMode and
-        // NumberOfControlees take effect first regardless of TLV order in the command.
-        let (deferred_tlvs, immediate_tlvs): (Vec<_>, Vec<_>) =
-            cmd.tlvs.into_iter().partition(|cfg| {
-                matches!(
-                    cfg.cfg_id,
-                    uci::AppConfigTlvType::DeviceMacAddress | uci::AppConfigTlvType::DstMacAddress
-                )
-            });
-        for cfg in immediate_tlvs.into_iter().chain(deferred_tlvs) {
-            match app_config.set(cfg.cfg_id, &cfg.v) {
-                Ok(_) => (),
-                Err(_) => invalid_parameters.push(AppConfigStatus {
-                    cfg_id: cfg.cfg_id,
-                    status: uci::Status::InvalidParam,
-                }),
-            }
-        }
-
-        if !app_config.has_valid_proximity_bounds()
-            && !invalid_parameters.iter().any(|p| {
-                matches!(
-                    p.cfg_id,
-                    AppConfigTlvType::NearProximityConfig | AppConfigTlvType::FarProximityConfig
-                )
-            })
-        {
-            if has_near {
-                invalid_parameters.push(AppConfigStatus {
-                    cfg_id: AppConfigTlvType::NearProximityConfig,
-                    status: uci::Status::InvalidParam,
-                });
-            }
-            if has_far {
-                invalid_parameters.push(AppConfigStatus {
-                    cfg_id: AppConfigTlvType::FarProximityConfig,
-                    status: uci::Status::InvalidParam,
-                });
-            }
-        }
-
+        const IMMUTABLE_ACTIVE_PARAMETERS: &[AppConfigTlvType] = &[AppConfigTlvType::AoaResultReq];
         if session.state == SessionState::SessionStateActive
-            && has_ranging_duration
-            && app_config.ranging_duration() == 0
-            && !invalid_parameters
+            && cmd
+                .tlvs
                 .iter()
-                .any(|p| p.cfg_id == AppConfigTlvType::RangingDuration)
+                .any(|cfg| IMMUTABLE_ACTIVE_PARAMETERS.contains(&cfg.cfg_id))
         {
-            invalid_parameters.push(AppConfigStatus {
-                cfg_id: AppConfigTlvType::RangingDuration,
-                status: uci::Status::InvalidParam,
-            });
+            return SessionSetAppConfigRsp {
+                status: uci::Status::ErrorSessionActive,
+                cfg_status: Vec::new(),
+            }
+            .into();
         }
 
-        if !app_config.has_mandatory_parameters() {
+        let applied = session.app_config.apply_tlvs(session.state, cmd.tlvs);
+
+        if !applied.app_config.has_mandatory_parameters() {
             tracing::error!(
                 "[{}:0x{session_handle:x}] missing mandatory APP config parameters",
                 self.handle
             );
             return SessionSetAppConfigRsp {
                 status: uci::Status::Rejected,
-                cfg_status: vec![],
+                cfg_status: Vec::new(),
             }
             .into();
         }
 
-        if invalid_parameters.is_empty() {
-            if resets_ccc_sts {
-                session.ccc_last_sts_index_used = None;
-            }
-            session.set_app_config(app_config, now);
-            let effects = if session.state == SessionState::SessionStateInit {
-                session
-                    .set_state(
-                        SessionState::SessionStateIdle,
-                        ReasonCode::StateChangeWithSessionManagementCommands,
-                    )
-                    .map(DeviceEffect::send_control)
-            } else {
-                None
-            };
-            CommandOutput::with_effects(
-                SessionSetAppConfigRsp {
-                    status: uci::Status::Ok,
-                    cfg_status: invalid_parameters,
-                },
-                effects,
-            )
-        } else {
-            SessionSetAppConfigRsp {
+        if !applied.invalid_parameters.is_empty() {
+            return SessionSetAppConfigRsp {
                 status: uci::Status::InvalidParam,
-                cfg_status: invalid_parameters,
+                cfg_status: applied.invalid_parameters,
             }
-            .into()
+            .into();
         }
+
+        if applied.resets_ccc_sts {
+            session.ccc_last_sts_index_used = None;
+        }
+        session.set_app_config(applied.app_config, now);
+        let effects = if session.state == SessionState::SessionStateInit {
+            session
+                .set_state(
+                    SessionState::SessionStateIdle,
+                    ReasonCode::StateChangeWithSessionManagementCommands,
+                )
+                .map(DeviceEffect::send_control)
+        } else {
+            None
+        };
+        CommandOutput::with_effects(
+            SessionSetAppConfigRsp {
+                status: uci::Status::Ok,
+                cfg_status: Vec::new(),
+            },
+            effects,
+        )
     }
 
     pub fn session_get_app_config(&self, cmd: SessionGetAppConfigCmd) -> SessionGetAppConfigRsp {
@@ -488,6 +411,112 @@ impl Device {
             },
             result.effects,
         )
+    }
+}
+
+struct AppliedAppConfig {
+    app_config: AppConfig,
+    invalid_parameters: Vec<AppConfigStatus>,
+    resets_ccc_sts: bool,
+}
+
+struct CrossParamValidationFlags {
+    has_near: bool,
+    has_far: bool,
+    has_ranging_duration: bool,
+}
+
+impl CrossParamValidationFlags {
+    fn from_tlvs(tlvs: &[AppConfigTlv]) -> Self {
+        Self {
+            has_near: tlvs
+                .iter()
+                .any(|cfg| cfg.cfg_id == AppConfigTlvType::NearProximityConfig),
+            has_far: tlvs
+                .iter()
+                .any(|cfg| cfg.cfg_id == AppConfigTlvType::FarProximityConfig),
+            has_ranging_duration: tlvs
+                .iter()
+                .any(|cfg| cfg.cfg_id == AppConfigTlvType::RangingDuration),
+        }
+    }
+}
+
+impl AppConfig {
+    fn apply_tlvs(&self, session_state: SessionState, tlvs: Vec<AppConfigTlv>) -> AppliedAppConfig {
+        let mut app_config = self.clone();
+        let mut invalid_parameters = Vec::new();
+        let resets_ccc_sts = tlvs
+            .iter()
+            .any(|cfg| cfg.cfg_id == AppConfigTlvType::StsIndex);
+        let flags = CrossParamValidationFlags::from_tlvs(&tlvs);
+
+        // Defer DeviceMacAddress and DstMacAddress so MacAddressMode and
+        // NumberOfControlees take effect first regardless of TLV order in the command.
+        let (deferred_tlvs, immediate_tlvs): (Vec<_>, Vec<_>) = tlvs.into_iter().partition(|cfg| {
+            matches!(
+                cfg.cfg_id,
+                AppConfigTlvType::DeviceMacAddress | AppConfigTlvType::DstMacAddress
+            )
+        });
+        for cfg in immediate_tlvs.into_iter().chain(deferred_tlvs) {
+            if app_config.set(cfg.cfg_id, &cfg.v).is_err() {
+                invalid_parameters.push(AppConfigStatus {
+                    cfg_id: cfg.cfg_id,
+                    status: uci::Status::InvalidParam,
+                });
+            }
+        }
+
+        app_config.validate_cross_params(session_state, &flags, &mut invalid_parameters);
+
+        AppliedAppConfig {
+            app_config,
+            invalid_parameters,
+            resets_ccc_sts,
+        }
+    }
+
+    fn validate_cross_params(
+        &self,
+        session_state: SessionState,
+        flags: &CrossParamValidationFlags,
+        invalid_parameters: &mut Vec<AppConfigStatus>,
+    ) {
+        let proximity_already_invalid = invalid_parameters.iter().any(|p| {
+            matches!(
+                p.cfg_id,
+                AppConfigTlvType::NearProximityConfig | AppConfigTlvType::FarProximityConfig
+            )
+        });
+        if !self.has_valid_proximity_bounds() && !proximity_already_invalid {
+            if flags.has_near {
+                invalid_parameters.push(AppConfigStatus {
+                    cfg_id: AppConfigTlvType::NearProximityConfig,
+                    status: uci::Status::InvalidParam,
+                });
+            }
+            if flags.has_far {
+                invalid_parameters.push(AppConfigStatus {
+                    cfg_id: AppConfigTlvType::FarProximityConfig,
+                    status: uci::Status::InvalidParam,
+                });
+            }
+        }
+
+        let ranging_duration_already_invalid = invalid_parameters
+            .iter()
+            .any(|p| p.cfg_id == AppConfigTlvType::RangingDuration);
+        if session_state == SessionState::SessionStateActive
+            && flags.has_ranging_duration
+            && self.ranging_duration() == 0
+            && !ranging_duration_already_invalid
+        {
+            invalid_parameters.push(AppConfigStatus {
+                cfg_id: AppConfigTlvType::RangingDuration,
+                status: uci::Status::InvalidParam,
+            });
+        }
     }
 }
 
