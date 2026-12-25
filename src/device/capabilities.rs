@@ -602,6 +602,7 @@ mod tests {
                 .map(Vec::len),
             Some(1)
         );
+        assert_eq!(caps.get(&CapTlvType::SupportedAoa), Some(&vec![0x0F]));
     }
 
     #[test]

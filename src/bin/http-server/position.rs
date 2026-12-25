@@ -122,6 +122,34 @@ mod tests {
     use super::Position;
 
     #[test]
+    fn azimuth_with_zero_z_delta() {
+        let origin = Position::new(0, 0, 0, 0, 0, 0);
+        assert_eq!(
+            origin.compute_range_azimuth_elevation(&Position::new(10, 0, 0, 0, 0, 0)),
+            (10, 90, 0)
+        );
+        assert_eq!(
+            origin.compute_range_azimuth_elevation(&Position::new(-10, 0, 0, 0, 0, 0)),
+            (10, -90, 0)
+        );
+    }
+
+    #[test]
+    fn compute_range_azimuth_elevation_from_non_origin() {
+        let a = Position::new(15, -7, 20, 0, 0, 0);
+        let b = Position::new(25, 3, 20, 0, 0, 0);
+        assert_eq!(a.compute_range_azimuth_elevation(&b), (14, 90, 45));
+    }
+
+    #[test]
+    fn display_formats_position_and_rotation() {
+        assert_eq!(
+            Position::new(1, -2, 3, 45, 10, 20).to_string(),
+            "Position: 1, -2, 3 Rotation: 45, 10, 20"
+        );
+    }
+
+    #[test]
     fn range() {
         let position_a = Position::new(0, 0, 0, 0, 0, 0);
         {

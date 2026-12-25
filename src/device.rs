@@ -1063,6 +1063,70 @@ mod tests {
     }
 
     #[test]
+    fn session_set_app_config_flags_zero_duration_with_other_invalid_tlv() {
+        let mut device = reset_device();
+        init_and_configure(&mut device, SESSION_ID, MultiNodeMode::OneToOne);
+        let _ = send_cmd(
+            &mut device,
+            SessionStartCmd {
+                session_id: SESSION_ID,
+            },
+        );
+        let packets = send_cmd(
+            &mut device,
+            SessionSetAppConfigCmd {
+                session_token: SESSION_ID,
+                tlvs: vec![
+                    AppConfigTlv {
+                        cfg_id: AppConfigTlvType::RangingRoundUsage,
+                        v: vec![0xFF],
+                    },
+                    AppConfigTlv {
+                        cfg_id: AppConfigTlvType::RangingDuration,
+                        v: 0u32.to_le_bytes().to_vec(),
+                    },
+                ],
+            },
+        );
+        let rsp = SessionSetAppConfigRsp::decode_full(&packets[0]).unwrap();
+        assert_eq!(rsp.status, uci::Status::InvalidParam);
+        assert_eq!(rsp.cfg_status.len(), 2);
+        assert!(
+            rsp.cfg_status
+                .iter()
+                .any(|s| s.cfg_id == AppConfigTlvType::RangingDuration)
+        );
+    }
+
+    #[test]
+    fn session_set_app_config_accepts_nonzero_ranging_duration_while_active() {
+        let mut device = reset_device();
+        init_and_configure(&mut device, SESSION_ID, MultiNodeMode::OneToOne);
+        let _ = send_cmd(
+            &mut device,
+            SessionStartCmd {
+                session_id: SESSION_ID,
+            },
+        );
+        let packets = send_cmd(
+            &mut device,
+            SessionSetAppConfigCmd {
+                session_token: SESSION_ID,
+                tlvs: vec![AppConfigTlv {
+                    cfg_id: AppConfigTlvType::RangingDuration,
+                    v: 200u32.to_le_bytes().to_vec(),
+                }],
+            },
+        );
+        assert_eq!(
+            SessionSetAppConfigRsp::decode_full(&packets[0])
+                .unwrap()
+                .status,
+            uci::Status::Ok
+        );
+    }
+
+    #[test]
     fn session_stop_when_idle_returns_rejected() {
         let mut device = reset_device();
         init_and_configure(&mut device, SESSION_ID, MultiNodeMode::OneToOne);
@@ -1424,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn ccc_empty_get_app_config_includes_last_sts_index_used() {
+    fn ccc_empty_get_app_config_returns_all_configs_including_last_sts_index_used() {
         let mut device = init_ccc_device_with_sts(100);
         let _ = send_cmd(
             &mut device,
@@ -1448,6 +1512,12 @@ mod tests {
         assert!(all_rsp.tlvs.iter().any(|tlv| {
             tlv.cfg_id == AppConfigTlvType::CccLastIndexUsed && tlv.v == 100u32.to_le_bytes()
         }));
+        assert!(
+            all_rsp
+                .tlvs
+                .iter()
+                .any(|tlv| tlv.cfg_id == AppConfigTlvType::DeviceRole)
+        );
     }
 
     #[test]

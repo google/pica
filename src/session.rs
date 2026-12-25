@@ -275,6 +275,26 @@ mod tests {
     }
 
     #[test]
+    fn poll_ranging_keeps_schedule_phase_when_polled_mid_interval() {
+        let interval = Duration::from_millis(STRIDE_1_INTERVAL_MS);
+        let t0 = Instant::now();
+        let mut session = make_session(uci::DeviceRole::Initiator, uci::DeviceType::Controller, 1);
+        session.start_ranging(t0);
+        assert!(session.poll_ranging(t0 + interval + Duration::from_millis(1)));
+        assert_eq!(session.next_ranging_at(), Some(t0 + 2 * interval));
+    }
+
+    #[test]
+    fn poll_ranging_advances_past_exact_next_deadline() {
+        let interval = Duration::from_millis(STRIDE_1_INTERVAL_MS);
+        let t0 = Instant::now();
+        let mut session = make_session(uci::DeviceRole::Initiator, uci::DeviceType::Controller, 1);
+        session.start_ranging(t0);
+        assert!(session.poll_ranging(t0 + 2 * interval));
+        assert_eq!(session.next_ranging_at(), Some(t0 + 3 * interval));
+    }
+
+    #[test]
     fn set_app_config_reschedules_next_ranging_deadline() {
         let mut session = make_session(uci::DeviceRole::Initiator, uci::DeviceType::Controller, 1);
         let t0 = Instant::now();
