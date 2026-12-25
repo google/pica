@@ -424,6 +424,9 @@ struct CrossParamValidationFlags {
     has_near: bool,
     has_far: bool,
     has_ranging_duration: bool,
+    has_responder_slot_index: bool,
+    has_slots_per_rr: bool,
+    has_device_role: bool,
 }
 
 impl CrossParamValidationFlags {
@@ -438,6 +441,15 @@ impl CrossParamValidationFlags {
             has_ranging_duration: tlvs
                 .iter()
                 .any(|cfg| cfg.cfg_id == AppConfigTlvType::RangingDuration),
+            has_responder_slot_index: tlvs
+                .iter()
+                .any(|cfg| cfg.cfg_id == AppConfigTlvType::ResponderSlotIndex),
+            has_slots_per_rr: tlvs
+                .iter()
+                .any(|cfg| cfg.cfg_id == AppConfigTlvType::SlotsPerRr),
+            has_device_role: tlvs
+                .iter()
+                .any(|cfg| cfg.cfg_id == AppConfigTlvType::DeviceRole),
         }
     }
 }
@@ -516,6 +528,37 @@ impl AppConfig {
                 cfg_id: AppConfigTlvType::RangingDuration,
                 status: uci::Status::InvalidParam,
             });
+        }
+
+        let slot_already_invalid = invalid_parameters.iter().any(|p| {
+            matches!(
+                p.cfg_id,
+                AppConfigTlvType::ResponderSlotIndex
+                    | AppConfigTlvType::SlotsPerRr
+                    | AppConfigTlvType::DeviceRole
+            )
+        });
+        if session_state == SessionState::SessionStateActive
+            && self.has_invalid_responder_slot()
+            && !slot_already_invalid
+        {
+            invalid_parameters.extend(
+                [
+                    (
+                        flags.has_responder_slot_index,
+                        AppConfigTlvType::ResponderSlotIndex,
+                    ),
+                    (flags.has_slots_per_rr, AppConfigTlvType::SlotsPerRr),
+                    (flags.has_device_role, AppConfigTlvType::DeviceRole),
+                ]
+                .into_iter()
+                .filter_map(|(present, cfg_id)| {
+                    present.then_some(AppConfigStatus {
+                        cfg_id,
+                        status: uci::Status::InvalidParam,
+                    })
+                }),
+            );
         }
     }
 }

@@ -1126,6 +1126,15 @@ impl AppConfig {
         )
     }
 
+    pub fn has_invalid_responder_slot(&self) -> bool {
+        self.device_role() == Some(uci::DeviceRole::Responder)
+            && (self.is_ccc_or_aliro()
+                || self
+                    .tlvs
+                    .contains_key(&uci::AppConfigTlvType::ResponderSlotIndex))
+            && self.responder_slot_index() >= self.slots_per_rr()
+    }
+
     pub fn invalid_start_reason(&self) -> Option<uci::ReasonCode> {
         let Some(mac_size) = self.mac_address_size() else {
             return Some(uci::ReasonCode::ErrorMacAddressModeNotSupported);
@@ -1168,13 +1177,7 @@ impl AppConfig {
             return Some(uci::ReasonCode::ErrorInsufficientSlotsPerRr);
         }
 
-        if self.device_role() == Some(uci::DeviceRole::Responder)
-            && (self.is_ccc_or_aliro()
-                || self
-                    .tlvs
-                    .contains_key(&uci::AppConfigTlvType::ResponderSlotIndex))
-            && self.responder_slot_index() >= self.slots_per_rr()
-        {
+        if self.has_invalid_responder_slot() {
             return Some(uci::ReasonCode::ErrorInsufficientSlotsPerRr);
         }
 
