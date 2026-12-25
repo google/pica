@@ -1488,4 +1488,143 @@ mod tests {
         );
         assert_eq!(read_ccc_last_sts(&mut device), 0);
     }
+
+    fn set_app_config(device: &mut Device, tlvs: Vec<AppConfigTlv>) -> SessionSetAppConfigRsp {
+        let pkts = send_cmd(
+            device,
+            SessionSetAppConfigCmd {
+                session_token: SESSION_ID,
+                tlvs,
+            },
+        );
+        SessionSetAppConfigRsp::decode_full(&pkts[0]).unwrap()
+    }
+
+    fn start_active_ccc_session(tlvs: Vec<AppConfigTlv>) -> Device {
+        let mut device = reset_device();
+        let _ = send_cmd(
+            &mut device,
+            SessionInitCmd {
+                session_id: SESSION_ID,
+                session_type: SessionType::Ccc,
+            },
+        );
+        assert_eq!(set_app_config(&mut device, tlvs).status, uci::Status::Ok);
+        let start_pkts = send_cmd(
+            &mut device,
+            SessionStartCmd {
+                session_id: SESSION_ID,
+            },
+        );
+        assert_eq!(
+            SessionStartRsp::decode_full(&start_pkts[0]).unwrap().status,
+            uci::Status::Ok
+        );
+        device
+    }
+
+    #[test]
+    fn active_reconfig_rejects_responder_slot_at_or_above_slots_per_rr() {
+        for (cfg_id, value) in [
+            (AppConfigTlvType::ResponderSlotIndex, 4),
+            (AppConfigTlvType::SlotsPerRr, 2),
+        ] {
+            let mut device = start_active_ccc_session(vec![
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::DeviceRole,
+                    v: vec![DeviceRole::Responder as u8],
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::MultiNodeMode,
+                    v: vec![MultiNodeMode::OneToMany as u8],
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::SlotsPerRr,
+                    v: vec![4],
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::ResponderSlotIndex,
+                    v: vec![2],
+                },
+            ]);
+            let rsp = set_app_config(
+                &mut device,
+                vec![AppConfigTlv {
+                    cfg_id,
+                    v: vec![value],
+                }],
+            );
+            assert_eq!(rsp.status, uci::Status::InvalidParam, "{cfg_id:?}={value}");
+            assert_eq!(
+                rsp.cfg_status,
+                vec![AppConfigStatus {
+                    cfg_id,
+                    status: uci::Status::InvalidParam
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn active_reconfig_accepts_responder_slot_below_slots_per_rr() {
+        let mut device = start_active_ccc_session(vec![
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::DeviceRole,
+                v: vec![DeviceRole::Responder as u8],
+            },
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::MultiNodeMode,
+                v: vec![MultiNodeMode::OneToMany as u8],
+            },
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::SlotsPerRr,
+                v: vec![4],
+            },
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::ResponderSlotIndex,
+                v: vec![2],
+            },
+        ]);
+        let rsp = set_app_config(
+            &mut device,
+            vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::ResponderSlotIndex,
+                v: vec![3],
+            }],
+        );
+        assert_eq!(rsp.status, uci::Status::Ok);
+    }
+
+    #[test]
+    fn active_reconfig_rejects_switching_initiator_to_responder_with_invalid_slot() {
+        let mut device = start_active_ccc_session(vec![
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::DeviceRole,
+                v: vec![DeviceRole::Initiator as u8],
+            },
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::MultiNodeMode,
+                v: vec![MultiNodeMode::OneToMany as u8],
+            },
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::SlotsPerRr,
+                v: vec![1],
+            },
+        ]);
+        let rsp = set_app_config(
+            &mut device,
+            vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::DeviceRole,
+                v: vec![DeviceRole::Responder as u8],
+            }],
+        );
+        assert_eq!(rsp.status, uci::Status::InvalidParam);
+        assert_eq!(
+            rsp.cfg_status,
+            vec![AppConfigStatus {
+                cfg_id: AppConfigTlvType::DeviceRole,
+                status: uci::Status::InvalidParam,
+            }]
+        );
+    }
 }
