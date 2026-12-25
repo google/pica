@@ -1763,12 +1763,18 @@ mod tests {
         let _ = pica.drain_packets().count();
 
         // Re-start controlee (stopped by in-band termination on removal) and re-add to multicast list.
-        let _ = send_cmd(
+        let restart_pkts = send_cmd(
             &mut pica,
             controlee,
             SessionStartCmd {
                 session_id: EDGE_TRIGGER_SESSION_ID,
             },
+        );
+        assert_eq!(
+            SessionStartRsp::decode_full(&restart_pkts[0])
+                .unwrap()
+                .status,
+            uci::Status::Ok
         );
         let _ = send_cmd(
             &mut pica,
@@ -1788,5 +1794,234 @@ mod tests {
         );
         pica.ranging(controller, EDGE_TRIGGER_SESSION_ID);
         assert!(pica.drain_packets().next().is_some());
+    }
+
+    fn start_o2m_twr_controlee(pica: &mut Pica) -> Handle {
+        let controlee = add_reset_device(pica);
+        start_fira_session(
+            pica,
+            controlee,
+            &FiraSessionConfig {
+                session_id: TWR_SESSION_ID,
+                session_type: SessionType::FiraRangingSession,
+                role: DeviceRole::Responder,
+                dev_type: DeviceType::Controlee,
+                mac_mode: MacAddressMode::Mode0,
+                multi_node_mode: MultiNodeMode::OneToMany,
+                local_mac: &CONTROLEE_SHORT_MAC,
+                dst_mac: Some(&CONTROLLER_SHORT_MAC),
+                ranging_round_usage: RangingRoundUsage::DsTwrDeferredMode,
+                ranging_duration_ms: RANGING_DURATION_MS,
+                extra_tlvs: vec![],
+            },
+        );
+        controlee
+    }
+
+    #[test]
+    fn multicast_remove_skips_in_band_termination_when_count_is_zero() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(AOA_MEASUREMENT)));
+        let controller = add_reset_device(&mut pica);
+        start_fira_session(
+            &mut pica,
+            controller,
+            &FiraSessionConfig {
+                session_id: TWR_SESSION_ID,
+                session_type: SessionType::FiraRangingSession,
+                role: DeviceRole::Initiator,
+                dev_type: DeviceType::Controller,
+                mac_mode: MacAddressMode::Mode0,
+                multi_node_mode: MultiNodeMode::OneToMany,
+                local_mac: &CONTROLLER_SHORT_MAC,
+                dst_mac: Some(&CONTROLEE_SHORT_MAC),
+                ranging_round_usage: RangingRoundUsage::DsTwrDeferredMode,
+                ranging_duration_ms: RANGING_DURATION_MS,
+                extra_tlvs: vec![AppConfigTlv {
+                    cfg_id: AppConfigTlvType::InBandTerminationAttemptCount,
+                    v: vec![0],
+                }],
+            },
+        );
+        let controlee = start_o2m_twr_controlee(&mut pica);
+        let remove_pkts = send_cmd(
+            &mut pica,
+            controller,
+            SessionUpdateControllerMulticastListCmd {
+                session_token: TWR_SESSION_ID,
+                action: UpdateMulticastListAction::RemoveControlee,
+                payload: SessionUpdateControllerMulticastListCmdPayload {
+                    controlees: vec![Controlee {
+                        short_address: CONTROLEE_SHORT_MAC,
+                        subsession_id: 0,
+                    }],
+                }
+                .encode_to_vec()
+                .unwrap(),
+            },
+        );
+        assert_eq!(
+            SessionUpdateControllerMulticastListRsp::decode_full(&remove_pkts[0])
+                .unwrap()
+                .status,
+            uci::Status::Ok
+        );
+        let state_pkts = send_cmd(
+            &mut pica,
+            controlee,
+            SessionGetStateCmd {
+                session_token: TWR_SESSION_ID,
+            },
+        );
+        assert_eq!(
+            SessionGetStateRsp::decode_full(&state_pkts[0])
+                .unwrap()
+                .session_state,
+            SessionState::SessionStateActive
+        );
+    }
+
+    #[test]
+    fn twr_timeout_suppressed_by_proximity_trigger() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(AOA_MEASUREMENT)));
+        let (controller, controlee) = start_twr_pair(
+            &mut pica,
+            TWR_SESSION_ID,
+            MacAddressMode::Mode0,
+            &CONTROLLER_SHORT_MAC,
+            &CONTROLEE_SHORT_MAC,
+            vec![
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::SessionInfoNtfConfig,
+                    v: vec![SessionInfoNtfConfig::EnableProximityTrigger as u8],
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::NearProximityConfig,
+                    v: 0u16.to_le_bytes().to_vec(),
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::FarProximityConfig,
+                    v: 500u16.to_le_bytes().to_vec(),
+                },
+            ],
+        );
+        assert!(pica.remove_device(controlee));
+        pica.ranging(controller, TWR_SESSION_ID);
+        assert!(pica.drain_packets().next().is_none());
+    }
+
+    #[test]
+    fn twr_resolve_peer_times_out_unmatched_multicast_mac() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(AOA_MEASUREMENT)));
+        let missing_mac = [0xEE, 0xDD];
+        let controller = add_reset_device(&mut pica);
+        start_fira_session(
+            &mut pica,
+            controller,
+            &FiraSessionConfig {
+                session_id: TWR_SESSION_ID,
+                session_type: SessionType::FiraRangingSession,
+                role: DeviceRole::Initiator,
+                dev_type: DeviceType::Controller,
+                mac_mode: MacAddressMode::Mode0,
+                multi_node_mode: MultiNodeMode::OneToMany,
+                local_mac: &CONTROLLER_SHORT_MAC,
+                dst_mac: Some(&[CONTROLEE_SHORT_MAC, missing_mac].concat()),
+                ranging_round_usage: RangingRoundUsage::DsTwrDeferredMode,
+                ranging_duration_ms: RANGING_DURATION_MS,
+                extra_tlvs: vec![AppConfigTlv {
+                    cfg_id: AppConfigTlvType::NumberOfControlees,
+                    v: vec![2],
+                }],
+            },
+        );
+        let _controlee = start_o2m_twr_controlee(&mut pica);
+
+        pica.ranging(controller, TWR_SESSION_ID);
+        let pkt = pica.drain_packets().next().unwrap().1;
+        let ntf = ShortMacTwoWaySessionInfoNtf::decode_full(&pkt).unwrap();
+        assert_eq!(ntf.two_way_ranging_measurements.len(), 2);
+        assert_eq!(ntf.two_way_ranging_measurements[0].status, uci::Status::Ok);
+        assert_eq!(
+            ntf.two_way_ranging_measurements[1].status,
+            uci::Status::RangingRxTimeout
+        );
+    }
+
+    #[test]
+    fn twr_resolve_peer_times_out_stopped_controlee() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(AOA_MEASUREMENT)));
+        let (controller, controlee) = start_twr_pair(
+            &mut pica,
+            TWR_SESSION_ID,
+            MacAddressMode::Mode0,
+            &CONTROLLER_SHORT_MAC,
+            &CONTROLEE_SHORT_MAC,
+            vec![],
+        );
+        let stop_pkts = send_cmd(
+            &mut pica,
+            controlee,
+            SessionStopCmd {
+                session_id: TWR_SESSION_ID,
+            },
+        );
+        assert_eq!(
+            SessionStopRsp::decode_full(&stop_pkts[0]).unwrap().status,
+            uci::Status::Ok
+        );
+        pica.ranging(controller, TWR_SESSION_ID);
+        let pkt = pica.drain_packets().next().unwrap().1;
+        let ntf = ShortMacTwoWaySessionInfoNtf::decode_full(&pkt).unwrap();
+        assert_eq!(
+            ntf.two_way_ranging_measurements[0].status,
+            uci::Status::RangingRxTimeout
+        );
+    }
+
+    #[test]
+    fn ccc_selected_initiator_picks_lowest_handle() {
+        let estimator = PairwiseEstimator::default();
+        let mut pica = Pica::new(Box::new(estimator.clone()));
+        let init_low = start_ccc_or_aliro_session(
+            &mut pica,
+            TWR_SESSION_ID,
+            SessionType::Ccc,
+            DeviceRole::Initiator,
+            MultiNodeMode::OneToMany,
+            vec![],
+        );
+        let init_high = start_ccc_or_aliro_session(
+            &mut pica,
+            TWR_SESSION_ID,
+            SessionType::Ccc,
+            DeviceRole::Initiator,
+            MultiNodeMode::OneToMany,
+            vec![],
+        );
+        assert!(init_low < init_high);
+        let responder = start_ccc_or_aliro_session(
+            &mut pica,
+            TWR_SESSION_ID,
+            SessionType::Ccc,
+            DeviceRole::Responder,
+            MultiNodeMode::OneToMany,
+            vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::ResponderSlotIndex,
+                v: vec![1],
+            }],
+        );
+        for (init, range) in [(init_low, 120), (init_high, 999)] {
+            let m = RangingMeasurement {
+                range,
+                ..RangingMeasurement::default()
+            };
+            estimator.insert(responder, init, m);
+            estimator.insert(init, responder, m);
+        }
+
+        pica.ranging(responder, TWR_SESSION_ID);
+        let pkt = pica.drain_packets().next().unwrap().1;
+        let ntf = ShortMacTwoWaySessionInfoNtf::decode_full(&pkt).unwrap();
+        assert_eq!(ntf.two_way_ranging_measurements[0].distance, 120);
     }
 }

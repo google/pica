@@ -424,7 +424,6 @@ mod tests {
         azimuth: 14,
         elevation: -6,
     };
-    const OVERSIZED_DATA_HEADER: [u8; 8] = [0x42, 0x42, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00];
 
     fn start_data_session(
         pica: &mut Pica,
@@ -490,6 +489,38 @@ mod tests {
         payload: &[u8],
     ) {
         send_complete_data_to(pica, handle, session_id, RESPONDER_ADDR, seq, payload);
+    }
+
+    fn send_fragmented_data(pica: &mut Pica, dev: Handle, data: &[u8]) -> Vec<Vec<u8>> {
+        let full = DataMessageSnd {
+            pbf: PacketBoundaryFlag::Complete,
+            session_handle: DATA_SESSION_ID,
+            destination_address: RESPONDER_ADDR,
+            data_sequence_number: 1,
+            application_data: data.to_vec(),
+        }
+        .encode_to_vec()
+        .unwrap();
+        let chunks: Vec<&[u8]> = full[HEADER_SIZE..]
+            .chunks(MAX_DATA_PACKET_PAYLOAD_SIZE)
+            .collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let pbf = if idx + 1 == chunks.len() {
+                PacketBoundaryFlag::Complete
+            } else {
+                PacketBoundaryFlag::NotComplete
+            };
+            let pkt = DataPacket {
+                dpf: DataPacketFormat::DataSnd,
+                pbf,
+                mt: MessageType::Data,
+                payload: chunk.to_vec(),
+            }
+            .encode_to_vec()
+            .unwrap();
+            pica.handle_packet(dev, &pkt, Instant::now());
+        }
+        pica.drain_packets().map(|(_, p)| p).collect()
     }
 
     fn take_packet<T: Packet>(packets: &mut Vec<Vec<u8>>) -> T {
@@ -720,13 +751,23 @@ mod tests {
             DeviceRole::Initiator,
             DeviceType::Controller,
         );
-        let mut payload = OVERSIZED_DATA_HEADER.to_vec();
-        payload.resize(MAX_DATA_PACKET_PAYLOAD_SIZE + 1, 0x5A);
+        let valid_oversized = DataMessageSnd {
+            pbf: PacketBoundaryFlag::Complete,
+            session_handle: DATA_SESSION_ID,
+            destination_address: RESPONDER_ADDR,
+            data_sequence_number: 1,
+            application_data: vec![
+                0x5A;
+                MAX_DATA_PACKET_PAYLOAD_SIZE + 1 - DATA_MESSAGE_SND_HEADER_SIZE
+            ],
+        }
+        .encode_to_vec()
+        .unwrap();
         let oversized_pkt = DataPacket {
             dpf: DataPacketFormat::DataSnd,
             pbf: PacketBoundaryFlag::Complete,
             mt: MessageType::Data,
-            payload,
+            payload: valid_oversized[HEADER_SIZE..].to_vec(),
         }
         .encode_to_vec()
         .unwrap();
@@ -799,30 +840,9 @@ mod tests {
             },
         );
 
-        let start_controlee = |pica: &mut Pica, mac: &[u8; 2]| {
-            let h = add_reset_device(pica);
-            start_fira_session(
-                pica,
-                h,
-                &FiraSessionConfig {
-                    session_id: DATA_SESSION_ID,
-                    session_type: SessionType::FiraDataTransferSession,
-                    role: DeviceRole::Responder,
-                    dev_type: DeviceType::Controlee,
-                    mac_mode: MacAddressMode::Mode0,
-                    multi_node_mode: MultiNodeMode::OneToMany,
-                    local_mac: mac,
-                    dst_mac: Some(&CONTROLLER_MAC),
-                    ranging_round_usage: RangingRoundUsage::DsTwrDeferredMode,
-                    ranging_duration_ms: RANGING_DURATION_MS,
-                    extra_tlvs: vec![],
-                },
-            );
-            h
-        };
-        let peer_a = start_controlee(&mut pica, &PEER_A_MAC);
-        let peer_b = start_controlee(&mut pica, &PEER_B_MAC);
-        let unlisted = start_controlee(&mut pica, &UNLISTED_MAC);
+        let peer_a = start_o2m_controlee(&mut pica, &PEER_A_MAC);
+        let peer_b = start_o2m_controlee(&mut pica, &PEER_B_MAC);
+        let unlisted = start_o2m_controlee(&mut pica, &UNLISTED_MAC);
 
         send_complete_data_to(
             &mut pica,
@@ -958,6 +978,187 @@ mod tests {
         assert_eq!(
             take_packet::<SessionDataTransferStatusNtf>(&mut clee_pkts).status,
             DataTransferNtfStatusCode::UciDataTransferStatusErrorDataTransfer
+        );
+    }
+
+    fn start_o2m_controlee(pica: &mut Pica, mac: &[u8; 2]) -> Handle {
+        let handle = add_reset_device(pica);
+        start_fira_session(
+            pica,
+            handle,
+            &FiraSessionConfig {
+                session_id: DATA_SESSION_ID,
+                session_type: SessionType::FiraDataTransferSession,
+                role: DeviceRole::Responder,
+                dev_type: DeviceType::Controlee,
+                mac_mode: MacAddressMode::Mode0,
+                multi_node_mode: MultiNodeMode::OneToMany,
+                local_mac: mac,
+                dst_mac: Some(&CONTROLLER_MAC),
+                ranging_round_usage: RangingRoundUsage::DsTwrDeferredMode,
+                ranging_duration_ms: RANGING_DURATION_MS,
+                extra_tlvs: vec![],
+            },
+        );
+        handle
+    }
+
+    #[test]
+    fn o2m_controller_unicast_delivers_only_to_target() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+        let c2_mac = [0x9A, 0xBC];
+        let controller = add_reset_device(&mut pica);
+        start_fira_session(
+            &mut pica,
+            controller,
+            &FiraSessionConfig {
+                session_id: DATA_SESSION_ID,
+                session_type: SessionType::FiraDataTransferSession,
+                role: DeviceRole::Initiator,
+                dev_type: DeviceType::Controller,
+                mac_mode: MacAddressMode::Mode0,
+                multi_node_mode: MultiNodeMode::OneToMany,
+                local_mac: &CONTROLLER_MAC,
+                dst_mac: Some(&[RESPONDER_MAC, c2_mac].concat()),
+                ranging_round_usage: RangingRoundUsage::DsTwrDeferredMode,
+                ranging_duration_ms: RANGING_DURATION_MS,
+                extra_tlvs: vec![AppConfigTlv {
+                    cfg_id: AppConfigTlvType::NumberOfControlees,
+                    v: vec![2],
+                }],
+            },
+        );
+        let c1 = start_o2m_controlee(&mut pica, &RESPONDER_MAC);
+        let c2 = start_o2m_controlee(&mut pica, &c2_mac);
+
+        send_complete_data_to(
+            &mut pica,
+            controller,
+            DATA_SESSION_ID,
+            RESPONDER_ADDR,
+            1,
+            b"only-c1",
+        );
+        let _ = pica.drain_packets().count();
+
+        pica.ranging(controller, DATA_SESSION_ID);
+        let drained: Vec<_> = pica.drain_packets().collect();
+        assert!(drained.iter().all(|(h, _)| *h != c2));
+        let mut c1_pkts: Vec<_> = drained
+            .into_iter()
+            .filter_map(|(h, p)| (h == c1).then_some(p))
+            .collect();
+        assert_eq!(
+            take_packet::<DataMessageRcv>(&mut c1_pkts).application_data,
+            b"only-c1"
+        );
+    }
+
+    #[test]
+    fn data_send_accepts_second_message_after_delivery() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+        let controller = start_data_session(
+            &mut pica,
+            DATA_SESSION_ID,
+            SessionType::FiraDataTransferSession,
+            DeviceRole::Initiator,
+            DeviceType::Controller,
+        );
+        send_complete_data(&mut pica, controller, DATA_SESSION_ID, 1, b"first");
+        let _ = pica.drain_packets().count();
+        pica.ranging(controller, DATA_SESSION_ID);
+        let _ = pica.drain_packets().count();
+
+        send_complete_data(&mut pica, controller, DATA_SESSION_ID, 2, b"second");
+        let mut ack: Vec<_> = pica.drain_packets().map(|(_, p)| p).collect();
+        assert_eq!(
+            take_packet::<SessionDataCreditNtf>(&mut ack).credit_availability,
+            CreditAvailability::CreditNotAvailable
+        );
+    }
+
+    #[test]
+    fn data_send_below_header_size_emits_invalid_format() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+        let dev = start_data_session(
+            &mut pica,
+            DATA_SESSION_ID,
+            SessionType::FiraDataTransferSession,
+            DeviceRole::Initiator,
+            DeviceType::Controller,
+        );
+        let short_pkt = DataPacket {
+            dpf: DataPacketFormat::DataSnd,
+            pbf: PacketBoundaryFlag::Complete,
+            mt: MessageType::Data,
+            payload: vec![0xAA; DATA_MESSAGE_SND_HEADER_SIZE - 1],
+        }
+        .encode_to_vec()
+        .unwrap();
+        pica.handle_packet(dev, &short_pkt, Instant::now());
+        let mut out: Vec<_> = pica.drain_packets().map(|(_, p)| p).collect();
+        assert_eq!(
+            take_packet::<SessionDataTransferStatusNtf>(&mut out).status,
+            DataTransferNtfStatusCode::UciDataTransferStatusInvalidFormat
+        );
+    }
+
+    #[test]
+    fn data_send_header_only_is_accepted() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+        let dev = start_data_session(
+            &mut pica,
+            DATA_SESSION_ID,
+            SessionType::FiraDataTransferSession,
+            DeviceRole::Initiator,
+            DeviceType::Controller,
+        );
+        let mut out = send_fragmented_data(&mut pica, dev, &[]);
+        assert_eq!(
+            take_packet::<SessionDataCreditNtf>(&mut out).credit_availability,
+            CreditAvailability::CreditNotAvailable
+        );
+    }
+
+    #[test]
+    fn data_send_at_max_message_size_is_accepted() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+        let dev = start_data_session(
+            &mut pica,
+            DATA_SESSION_ID,
+            SessionType::FiraDataTransferSession,
+            DeviceRole::Initiator,
+            DeviceType::Controller,
+        );
+        let out = send_fragmented_data(&mut pica, dev, &vec![0x11; MAX_DATA_MESSAGE_SIZE]);
+        assert!(
+            out.iter()
+                .all(|p| SessionDataTransferStatusNtf::decode_full(p).is_err())
+        );
+        assert_eq!(
+            out.iter()
+                .filter_map(|p| SessionDataCreditNtf::decode_full(p).ok())
+                .next_back()
+                .unwrap()
+                .credit_availability,
+            CreditAvailability::CreditNotAvailable
+        );
+    }
+
+    #[test]
+    fn data_send_over_max_message_size_emits_invalid_format() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(SAMPLE_MEASUREMENT)));
+        let dev = start_data_session(
+            &mut pica,
+            DATA_SESSION_ID,
+            SessionType::FiraDataTransferSession,
+            DeviceRole::Initiator,
+            DeviceType::Controller,
+        );
+        let mut out = send_fragmented_data(&mut pica, dev, &vec![0x11; MAX_DATA_MESSAGE_SIZE + 1]);
+        assert_eq!(
+            take_packet::<SessionDataTransferStatusNtf>(&mut out).status,
+            DataTransferNtfStatusCode::UciDataTransferStatusInvalidFormat
         );
     }
 }

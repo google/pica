@@ -436,7 +436,7 @@ mod tests {
                     out_data.as_mut_ptr(),
                     MAX_PACKET_SIZE
                 ),
-                ERR_INVALID_ARG
+                -1
             );
             assert_eq!(
                 pica_pop_packet(
@@ -445,16 +445,16 @@ mod tests {
                     out_data.as_mut_ptr(),
                     MAX_PACKET_SIZE
                 ),
-                ERR_INVALID_ARG
+                -1
             );
             assert_eq!(
                 pica_pop_packet(pica, &mut out_handle, ptr::null_mut(), MAX_PACKET_SIZE),
-                ERR_INVALID_ARG
+                -1
             );
 
             assert_eq!(
                 pica_pop_packet(pica, &mut out_handle, out_data.as_mut_ptr(), 2),
-                ERR_BUFFER_TOO_SMALL
+                -2
             );
 
             let len = pica_pop_packet(
