@@ -1126,6 +1126,15 @@ impl AppConfig {
         )
     }
 
+    pub fn has_invalid_responder_slot(&self) -> bool {
+        self.device_role() == Some(uci::DeviceRole::Responder)
+            && (self.is_ccc_or_aliro()
+                || self
+                    .tlvs
+                    .contains_key(&uci::AppConfigTlvType::ResponderSlotIndex))
+            && self.responder_slot_index() >= self.slots_per_rr()
+    }
+
     pub fn invalid_start_reason(&self) -> Option<uci::ReasonCode> {
         let Some(mac_size) = self.mac_address_size() else {
             return Some(uci::ReasonCode::ErrorMacAddressModeNotSupported);
@@ -1168,13 +1177,7 @@ impl AppConfig {
             return Some(uci::ReasonCode::ErrorInsufficientSlotsPerRr);
         }
 
-        if self.device_role() == Some(uci::DeviceRole::Responder)
-            && (self.is_ccc_or_aliro()
-                || self
-                    .tlvs
-                    .contains_key(&uci::AppConfigTlvType::ResponderSlotIndex))
-            && self.responder_slot_index() >= self.slots_per_rr()
-        {
+        if self.has_invalid_responder_slot() {
             return Some(uci::ReasonCode::ErrorInsufficientSlotsPerRr);
         }
 
@@ -1910,5 +1913,305 @@ mod tests {
                 Err(AppConfigError::UnsupportedRangingRoundUsage(unsupported))
             );
         }
+    }
+
+    #[test]
+    fn parse_tlv_round_trips_non_default_enum_and_byte_parameters() {
+        let mut fira = fira_config();
+        let enum_cases: &[(uci::AppConfigTlvType, u8)] = &[
+            (
+                uci::AppConfigTlvType::MacFcsType,
+                uci::MacFcsType::Crc32 as u8,
+            ),
+            (
+                uci::AppConfigTlvType::RframeConfig,
+                uci::RframeConfig::Sp1 as u8,
+            ),
+            (
+                uci::AppConfigTlvType::PreambleDuration,
+                uci::PreambleDuration::Duration32Symbols as u8,
+            ),
+            (
+                uci::AppConfigTlvType::PrfMode,
+                uci::PrfMode::HprfMode124m8 as u8,
+            ),
+            (
+                uci::AppConfigTlvType::KeyRotation,
+                uci::KeyRotation::Enable as u8,
+            ),
+            (
+                uci::AppConfigTlvType::BprfPhrDataRate,
+                uci::BprfPhrDataRate::DataRate6m81 as u8,
+            ),
+            (
+                uci::AppConfigTlvType::StsLength,
+                uci::StsLength::Length128Symbols as u8,
+            ),
+        ];
+        for &(id, value) in enum_cases {
+            assert_eq!(fira.set(id, &[value]), Ok(()), "valid {id:?}");
+            assert_eq!(fira.get(id).as_deref(), Some(&[value][..]), "get {id:?}");
+            assert_eq!(
+                fira.set(id, &[0xFF]),
+                Err(AppConfigError::InvalidEnumValue { id, value: 0xFF }),
+                "invalid {id:?}"
+            );
+        }
+
+        let single_variant_enums: &[(uci::AppConfigTlvType, u8)] = &[
+            (
+                uci::AppConfigTlvType::LinkLayerMode,
+                uci::LinkLayerMode::BypassMode as u8,
+            ),
+            (
+                uci::AppConfigTlvType::RangingTimeStruct,
+                uci::RangingTimeStruct::BlockBasedScheduling as u8,
+            ),
+        ];
+        for &(id, value) in single_variant_enums {
+            assert_eq!(fira.set(id, &[value]), Ok(()), "valid {id:?}");
+            assert_eq!(
+                fira.set(id, &[0xFF]),
+                Err(AppConfigError::InvalidEnumValue { id, value: 0xFF }),
+                "invalid {id:?}"
+            );
+        }
+
+        for (id, valid, invalid) in [
+            (
+                uci::AppConfigTlvType::StaticStsIv,
+                &[1u8; 6][..],
+                &[1u8; 5][..],
+            ),
+            (
+                uci::AppConfigTlvType::SessionTimeBase,
+                &[2u8; 9][..],
+                &[2u8; 8][..],
+            ),
+        ] {
+            assert_eq!(fira.set(id, valid), Ok(()), "valid {id:?}");
+            assert_eq!(fira.get(id).as_deref(), Some(valid), "get {id:?}");
+            assert_eq!(
+                fira.set(id, invalid),
+                Err(AppConfigError::InvalidLength {
+                    id,
+                    expected: valid.len(),
+                    actual: invalid.len(),
+                }),
+                "invalid {id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ccc_uwb_time0_accepts_u64_and_rejects_short_payload() {
+        let mut ccc = AppConfig::new(uci::SessionType::Ccc);
+        let time0 = 0x1122_3344_5566_7788u64.to_le_bytes();
+        assert_eq!(ccc.set(uci::AppConfigTlvType::CccUwbTime0, &time0), Ok(()));
+        assert_eq!(
+            ccc.get(uci::AppConfigTlvType::CccUwbTime0).as_deref(),
+            Some(time0.as_slice())
+        );
+        assert_eq!(
+            ccc.set(uci::AppConfigTlvType::CccUwbTime0, &[1; 4]),
+            Err(AppConfigError::InvalidLength {
+                id: uci::AppConfigTlvType::CccUwbTime0,
+                expected: 8,
+                actual: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn ccc_hop_mode_key_accepts_4_and_16_bytes_only() {
+        let mut ccc = AppConfig::new(uci::SessionType::Ccc);
+        for valid_key in [&[0xAA; 4][..], &[0xBB; 16][..]] {
+            assert_eq!(
+                ccc.set(uci::AppConfigTlvType::CccHopModeKey, valid_key),
+                Ok(())
+            );
+        }
+        for bad_len in [3, 15, 17] {
+            assert_eq!(
+                ccc.set(uci::AppConfigTlvType::CccHopModeKey, &vec![0xCC; bad_len]),
+                Err(AppConfigError::InvalidCccHopModeKeyLength { actual: bad_len })
+            );
+        }
+    }
+
+    #[test]
+    fn default_aoa_bounds_encode_full_sphere() {
+        let aoa_raw = fira_config()
+            .get(uci::AppConfigTlvType::AoaBoundConfig)
+            .unwrap();
+        assert_eq!(
+            aoa_raw.as_ref(),
+            &[0x00, 0xA6, 0x00, 0x5A, 0x00, 0xD3, 0x00, 0x2D]
+        );
+    }
+
+    #[test]
+    fn to_tlvs_emits_default_cap_size_range_when_unset() {
+        let cap: Vec<_> = fira_config()
+            .to_tlvs()
+            .into_iter()
+            .filter(|t| t.cfg_id == uci::AppConfigTlvType::CapSizeRange)
+            .collect();
+        assert_eq!(cap.len(), 1);
+        assert_eq!(cap[0].v, vec![24, 5]);
+    }
+
+    #[test]
+    fn to_tlvs_does_not_duplicate_explicit_cap_size_range() {
+        let mut fira = fira_config();
+        fira.set(uci::AppConfigTlvType::CapSizeRange, &[5, 1])
+            .unwrap();
+        let cap: Vec<_> = fira
+            .to_tlvs()
+            .into_iter()
+            .filter(|t| t.cfg_id == uci::AppConfigTlvType::CapSizeRange)
+            .collect();
+        assert_eq!(cap.len(), 1);
+        assert_eq!(cap[0].v, vec![5, 1]);
+    }
+
+    #[test]
+    fn to_tlvs_omits_cap_size_range_for_ccc_and_aliro() {
+        for session_type in [uci::SessionType::Ccc, uci::SessionType::Aliro] {
+            assert!(
+                AppConfig::new(session_type)
+                    .to_tlvs()
+                    .iter()
+                    .all(|t| t.cfg_id != uci::AppConfigTlvType::CapSizeRange),
+                "{session_type:?} must not emit CapSizeRange"
+            );
+        }
+    }
+
+    #[test]
+    fn fira_and_ccc_compatibility_rejects_single_field_mismatches() {
+        let controller = fira_config();
+        let mut base_peer = fira_config();
+        base_peer
+            .set(
+                uci::AppConfigTlvType::DeviceRole,
+                &[uci::DeviceRole::Responder as u8],
+            )
+            .unwrap();
+        base_peer
+            .set(
+                uci::AppConfigTlvType::DeviceType,
+                &[uci::DeviceType::Controlee as u8],
+            )
+            .unwrap();
+        base_peer
+            .set(uci::AppConfigTlvType::DeviceMacAddress, &PEER_SHORT_MAC)
+            .unwrap();
+        base_peer
+            .set(uci::AppConfigTlvType::DstMacAddress, &LOCAL_SHORT_MAC)
+            .unwrap();
+        assert!(controller.is_compatible_for_ranging(&base_peer));
+
+        let mutations: &[(&str, uci::AppConfigTlvType, &[u8])] = &[
+            (
+                "device_role",
+                uci::AppConfigTlvType::DeviceRole,
+                &[uci::DeviceRole::Initiator as u8],
+            ),
+            (
+                "device_type",
+                uci::AppConfigTlvType::DeviceType,
+                &[uci::DeviceType::Controller as u8],
+            ),
+            (
+                "mac_mode",
+                uci::AppConfigTlvType::MacAddressMode,
+                &[uci::MacAddressMode::Mode2 as u8],
+            ),
+            (
+                "channel",
+                uci::AppConfigTlvType::ChannelNumber,
+                &[uci::ChannelNumber::ChannelNumber5 as u8],
+            ),
+            (
+                "peer_dst",
+                uci::AppConfigTlvType::DstMacAddress,
+                &EXTRA_PEER_SHORT_MAC,
+            ),
+            (
+                "peer_src",
+                uci::AppConfigTlvType::DeviceMacAddress,
+                &EXTRA_PEER_SHORT_MAC,
+            ),
+        ];
+        for &(label, id, val) in mutations {
+            let mut mutated = base_peer.clone();
+            mutated.set(id, val).unwrap();
+            assert!(
+                !controller.is_compatible_for_ranging(&mutated),
+                "expected mismatch for {label}"
+            );
+        }
+
+        let mut ccc_peer = AppConfig::new(uci::SessionType::Ccc);
+        ccc_peer
+            .set(
+                uci::AppConfigTlvType::DeviceRole,
+                &[uci::DeviceRole::Responder as u8],
+            )
+            .unwrap();
+        assert!(!controller.is_compatible_for_ranging(&ccc_peer));
+        assert!(!ccc_peer.is_compatible_for_ranging(&controller));
+    }
+
+    #[test]
+    fn ccc_mandatory_parameters_require_both_role_and_multi_node_mode() {
+        let mut role_only = AppConfig::new(uci::SessionType::Ccc);
+        role_only
+            .set(
+                uci::AppConfigTlvType::DeviceRole,
+                &[uci::DeviceRole::Initiator as u8],
+            )
+            .unwrap();
+        assert!(!role_only.has_mandatory_parameters());
+
+        let mut mode_only = AppConfig::new(uci::SessionType::Ccc);
+        mode_only
+            .set(
+                uci::AppConfigTlvType::MultiNodeMode,
+                &[uci::MultiNodeMode::OneToMany as u8],
+            )
+            .unwrap();
+        assert!(!mode_only.has_mandatory_parameters());
+
+        role_only
+            .set(
+                uci::AppConfigTlvType::MultiNodeMode,
+                &[uci::MultiNodeMode::OneToMany as u8],
+            )
+            .unwrap();
+        assert!(role_only.has_mandatory_parameters());
+    }
+
+    #[test]
+    fn invalid_start_reason_enforces_eight_controlee_limit() {
+        let mut o2m = fira_config();
+        o2m.set(
+            uci::AppConfigTlvType::MultiNodeMode,
+            &[uci::MultiNodeMode::OneToMany as u8],
+        )
+        .unwrap();
+        let eight_macs: Vec<MacAddress> = (1u8..=8).map(|i| MacAddress::Short([0x10, i])).collect();
+        o2m.set_number_of_controlees(8);
+        o2m.set_dst_mac_address(&eight_macs);
+        assert_eq!(o2m.invalid_start_reason(), None);
+
+        let nine_macs: Vec<MacAddress> = (1u8..=9).map(|i| MacAddress::Short([0x10, i])).collect();
+        o2m.set_number_of_controlees(9);
+        o2m.set_dst_mac_address(&nine_macs);
+        assert_eq!(
+            o2m.invalid_start_reason(),
+            Some(uci::ReasonCode::ErrorInvalidNumOfControlees)
+        );
     }
 }

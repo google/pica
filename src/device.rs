@@ -112,7 +112,7 @@ fn command_error_response(gid: GroupId, oid: u8, status: uci::Status) -> Control
     ControlPacket {
         mt: uci::MessageType::Response,
         gid,
-        payload: vec![oid, 0, 0, status.into()],
+        payload: vec![oid & crate::OID_MASK, 0, 0, status.into()],
     }
 }
 
@@ -355,7 +355,7 @@ impl Device {
                     //      STATUS_SYNTAX_ERROR.
                     Err(_) => {
                         let group_id = mt_gid & 0xf;
-                        let opcode_id = oid & 0x3f;
+                        let opcode_id = oid & crate::OID_MASK;
 
                         let status = if GroupId::try_from(group_id).is_ok() {
                             uci::Status::UnknownOid
@@ -755,6 +755,25 @@ mod tests {
     }
 
     #[test]
+    fn error_responses_mask_oid_rfu_bits() {
+        let mut device = reset_device();
+        for (gid_byte, oid, expected_status) in [
+            (0x20, 0x3F, UCI_STATUS_UNKNOWN_OID),
+            (0x20 | VENDOR_RESERVED_GID, TEST_OID, UCI_STATUS_UNKNOWN_GID),
+            (0x20 | UNASSIGNED_GID, TEST_OID, UCI_STATUS_UNKNOWN_GID),
+        ] {
+            let cmd = [gid_byte, 0xC0 | oid, 0x00, 0x00];
+            let effects = device.receive_packet(cmd.to_vec(), Instant::now());
+            assert_eq!(effects.len(), 1);
+            let DeviceEffect::SendPacket(bytes) = &effects[0] else {
+                panic!("expected SendPacket");
+            };
+            assert_eq!(bytes[1], oid, "RFU bits leaked for gid_byte={gid_byte:#x}");
+            assert_eq!(bytes[4], expected_status);
+        }
+    }
+
+    #[test]
     fn session_init_rejects_duplicate_session_id() {
         let mut device = reset_device();
         let first = send_cmd(
@@ -1040,6 +1059,70 @@ mod tests {
                 cfg_id: AppConfigTlvType::RangingDuration,
                 status: uci::Status::InvalidParam,
             }]
+        );
+    }
+
+    #[test]
+    fn session_set_app_config_flags_zero_duration_with_other_invalid_tlv() {
+        let mut device = reset_device();
+        init_and_configure(&mut device, SESSION_ID, MultiNodeMode::OneToOne);
+        let _ = send_cmd(
+            &mut device,
+            SessionStartCmd {
+                session_id: SESSION_ID,
+            },
+        );
+        let packets = send_cmd(
+            &mut device,
+            SessionSetAppConfigCmd {
+                session_token: SESSION_ID,
+                tlvs: vec![
+                    AppConfigTlv {
+                        cfg_id: AppConfigTlvType::RangingRoundUsage,
+                        v: vec![0xFF],
+                    },
+                    AppConfigTlv {
+                        cfg_id: AppConfigTlvType::RangingDuration,
+                        v: 0u32.to_le_bytes().to_vec(),
+                    },
+                ],
+            },
+        );
+        let rsp = SessionSetAppConfigRsp::decode_full(&packets[0]).unwrap();
+        assert_eq!(rsp.status, uci::Status::InvalidParam);
+        assert_eq!(rsp.cfg_status.len(), 2);
+        assert!(
+            rsp.cfg_status
+                .iter()
+                .any(|s| s.cfg_id == AppConfigTlvType::RangingDuration)
+        );
+    }
+
+    #[test]
+    fn session_set_app_config_accepts_nonzero_ranging_duration_while_active() {
+        let mut device = reset_device();
+        init_and_configure(&mut device, SESSION_ID, MultiNodeMode::OneToOne);
+        let _ = send_cmd(
+            &mut device,
+            SessionStartCmd {
+                session_id: SESSION_ID,
+            },
+        );
+        let packets = send_cmd(
+            &mut device,
+            SessionSetAppConfigCmd {
+                session_token: SESSION_ID,
+                tlvs: vec![AppConfigTlv {
+                    cfg_id: AppConfigTlvType::RangingDuration,
+                    v: 200u32.to_le_bytes().to_vec(),
+                }],
+            },
+        );
+        assert_eq!(
+            SessionSetAppConfigRsp::decode_full(&packets[0])
+                .unwrap()
+                .status,
+            uci::Status::Ok
         );
     }
 
@@ -1405,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn ccc_empty_get_app_config_includes_last_sts_index_used() {
+    fn ccc_empty_get_app_config_returns_all_configs_including_last_sts_index_used() {
         let mut device = init_ccc_device_with_sts(100);
         let _ = send_cmd(
             &mut device,
@@ -1429,6 +1512,12 @@ mod tests {
         assert!(all_rsp.tlvs.iter().any(|tlv| {
             tlv.cfg_id == AppConfigTlvType::CccLastIndexUsed && tlv.v == 100u32.to_le_bytes()
         }));
+        assert!(
+            all_rsp
+                .tlvs
+                .iter()
+                .any(|tlv| tlv.cfg_id == AppConfigTlvType::DeviceRole)
+        );
     }
 
     #[test]
@@ -1468,5 +1557,144 @@ mod tests {
             uci::Status::Ok
         );
         assert_eq!(read_ccc_last_sts(&mut device), 0);
+    }
+
+    fn set_app_config(device: &mut Device, tlvs: Vec<AppConfigTlv>) -> SessionSetAppConfigRsp {
+        let pkts = send_cmd(
+            device,
+            SessionSetAppConfigCmd {
+                session_token: SESSION_ID,
+                tlvs,
+            },
+        );
+        SessionSetAppConfigRsp::decode_full(&pkts[0]).unwrap()
+    }
+
+    fn start_active_ccc_session(tlvs: Vec<AppConfigTlv>) -> Device {
+        let mut device = reset_device();
+        let _ = send_cmd(
+            &mut device,
+            SessionInitCmd {
+                session_id: SESSION_ID,
+                session_type: SessionType::Ccc,
+            },
+        );
+        assert_eq!(set_app_config(&mut device, tlvs).status, uci::Status::Ok);
+        let start_pkts = send_cmd(
+            &mut device,
+            SessionStartCmd {
+                session_id: SESSION_ID,
+            },
+        );
+        assert_eq!(
+            SessionStartRsp::decode_full(&start_pkts[0]).unwrap().status,
+            uci::Status::Ok
+        );
+        device
+    }
+
+    #[test]
+    fn active_reconfig_rejects_responder_slot_at_or_above_slots_per_rr() {
+        for (cfg_id, value) in [
+            (AppConfigTlvType::ResponderSlotIndex, 4),
+            (AppConfigTlvType::SlotsPerRr, 2),
+        ] {
+            let mut device = start_active_ccc_session(vec![
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::DeviceRole,
+                    v: vec![DeviceRole::Responder as u8],
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::MultiNodeMode,
+                    v: vec![MultiNodeMode::OneToMany as u8],
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::SlotsPerRr,
+                    v: vec![4],
+                },
+                AppConfigTlv {
+                    cfg_id: AppConfigTlvType::ResponderSlotIndex,
+                    v: vec![2],
+                },
+            ]);
+            let rsp = set_app_config(
+                &mut device,
+                vec![AppConfigTlv {
+                    cfg_id,
+                    v: vec![value],
+                }],
+            );
+            assert_eq!(rsp.status, uci::Status::InvalidParam, "{cfg_id:?}={value}");
+            assert_eq!(
+                rsp.cfg_status,
+                vec![AppConfigStatus {
+                    cfg_id,
+                    status: uci::Status::InvalidParam
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn active_reconfig_accepts_responder_slot_below_slots_per_rr() {
+        let mut device = start_active_ccc_session(vec![
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::DeviceRole,
+                v: vec![DeviceRole::Responder as u8],
+            },
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::MultiNodeMode,
+                v: vec![MultiNodeMode::OneToMany as u8],
+            },
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::SlotsPerRr,
+                v: vec![4],
+            },
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::ResponderSlotIndex,
+                v: vec![2],
+            },
+        ]);
+        let rsp = set_app_config(
+            &mut device,
+            vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::ResponderSlotIndex,
+                v: vec![3],
+            }],
+        );
+        assert_eq!(rsp.status, uci::Status::Ok);
+    }
+
+    #[test]
+    fn active_reconfig_rejects_switching_initiator_to_responder_with_invalid_slot() {
+        let mut device = start_active_ccc_session(vec![
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::DeviceRole,
+                v: vec![DeviceRole::Initiator as u8],
+            },
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::MultiNodeMode,
+                v: vec![MultiNodeMode::OneToMany as u8],
+            },
+            AppConfigTlv {
+                cfg_id: AppConfigTlvType::SlotsPerRr,
+                v: vec![1],
+            },
+        ]);
+        let rsp = set_app_config(
+            &mut device,
+            vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::DeviceRole,
+                v: vec![DeviceRole::Responder as u8],
+            }],
+        );
+        assert_eq!(rsp.status, uci::Status::InvalidParam);
+        assert_eq!(
+            rsp.cfg_status,
+            vec![AppConfigStatus {
+                cfg_id: AppConfigTlvType::DeviceRole,
+                status: uci::Status::InvalidParam,
+            }]
+        );
     }
 }

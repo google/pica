@@ -468,4 +468,62 @@ mod tests {
         assert_eq!(entry.reassemble(&partial_set_cfg), None);
         assert_eq!(entry.reassemble(&reset_cmd), Some(reset_cmd.to_vec()));
     }
+
+    #[test]
+    fn reassemble_ignores_oid_rfu_bits() {
+        let mut entry = DeviceEntry::new(Device::new(0));
+        let seg1 = [0x31, 0x03, 0x00, 0x02, 0xAA, 0xBB];
+        let seg2 = [0x21, 0xC3, 0x00, 0x02, 0xCC, 0xDD];
+
+        assert_eq!(entry.reassemble(&seg1), None);
+        assert_eq!(
+            entry.reassemble(&seg2),
+            Some(vec![0x31, 0x03, 0x00, 0x02, 0xAA, 0xBB, 0xCC, 0xDD])
+        );
+    }
+
+    #[test]
+    fn remove_device_retains_other_device_queued_packets() {
+        let mut pica = Pica::new(Box::new(test_support::FixedEstimator(
+            RangingMeasurement::default(),
+        )));
+        let dev_a = pica.add_device();
+        let dev_b = pica.add_device();
+        // DrainPackets pops elements lazily on iteration, so inspecting len leaves both queued.
+        assert_eq!(pica.drain_packets().len(), 2);
+
+        assert!(pica.remove_device(dev_a));
+        let remaining: Vec<Handle> = pica.drain_packets().map(|(h, _)| h).collect();
+        assert_eq!(remaining, vec![dev_b]);
+    }
+
+    #[test]
+    fn send_packet_keeps_data_under_data_limit_in_one_fragment() {
+        let mut pica = Pica::new(Box::new(test_support::FixedEstimator(
+            RangingMeasurement::default(),
+        )));
+        let dev = pica.add_device();
+        let _ = pica.drain_packets().count();
+
+        let mut data_pkt = vec![0x01, 0x00, 0x2C, 0x01];
+        data_pkt.resize(HEADER_SIZE + 300, 0xAB);
+        pica.send_packet(dev, data_pkt);
+        let lens: Vec<usize> = pica.drain_packets().map(|(_, p)| p.len()).collect();
+        assert_eq!(lens, vec![HEADER_SIZE + 300]);
+    }
+
+    #[test]
+    fn send_packet_splits_control_over_control_limit() {
+        let mut pica = Pica::new(Box::new(test_support::FixedEstimator(
+            RangingMeasurement::default(),
+        )));
+        let dev = pica.add_device();
+        let _ = pica.drain_packets().count();
+
+        let mut ctrl_pkt = vec![0x40, 0x02, 0x00, 0x00];
+        ctrl_pkt.resize(HEADER_SIZE + 300, 0xCD);
+        pica.send_packet(dev, ctrl_pkt);
+        let lens: Vec<usize> = pica.drain_packets().map(|(_, p)| p.len()).collect();
+        assert_eq!(lens, vec![HEADER_SIZE + 255, HEADER_SIZE + 45]);
+    }
 }

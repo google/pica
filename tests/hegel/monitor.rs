@@ -284,10 +284,17 @@ impl UciMonitor {
                     )
                 };
                 assert_eq!(encoded_len, actual_payload_len, "header length mismatch");
-                assert!(
-                    actual_payload_len <= max_len,
-                    "outbound fragment payload {actual_payload_len} exceeds max {max_len}"
-                );
+                if header.pbf == PacketBoundaryFlag::NotComplete {
+                    assert_eq!(
+                        actual_payload_len, max_len,
+                        "non-final outbound fragment payload {actual_payload_len} != max {max_len}"
+                    );
+                } else {
+                    assert!(
+                        actual_payload_len <= max_len,
+                        "outbound fragment payload {actual_payload_len} exceeds max {max_len}"
+                    );
+                }
 
                 let complete = reassemble_fragment(buffers, handle, fragment);
                 if header.pbf == PacketBoundaryFlag::Complete {

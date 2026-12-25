@@ -78,8 +78,7 @@ fn azimuth(delta: Vec3) -> f32 {
 }
 
 fn elevation(delta: Vec3) -> f32 {
-    checked_div(delta.y, f32::sqrt(delta.x.powi(2) + delta.z.powi(2)))
-        .map_or(delta.y.signum() * std::f32::consts::FRAC_PI_2, f32::atan)
+    delta.y.atan2(delta.x.hypot(delta.z))
 }
 
 impl Position {
@@ -121,6 +120,34 @@ impl Default for Position {
 #[cfg(test)]
 mod tests {
     use super::Position;
+
+    #[test]
+    fn azimuth_with_zero_z_delta() {
+        let origin = Position::new(0, 0, 0, 0, 0, 0);
+        assert_eq!(
+            origin.compute_range_azimuth_elevation(&Position::new(10, 0, 0, 0, 0, 0)),
+            (10, 90, 0)
+        );
+        assert_eq!(
+            origin.compute_range_azimuth_elevation(&Position::new(-10, 0, 0, 0, 0, 0)),
+            (10, -90, 0)
+        );
+    }
+
+    #[test]
+    fn compute_range_azimuth_elevation_from_non_origin() {
+        let a = Position::new(15, -7, 20, 0, 0, 0);
+        let b = Position::new(25, 3, 20, 0, 0, 0);
+        assert_eq!(a.compute_range_azimuth_elevation(&b), (14, 90, 45));
+    }
+
+    #[test]
+    fn display_formats_position_and_rotation() {
+        assert_eq!(
+            Position::new(1, -2, 3, 45, 10, 20).to_string(),
+            "Position: 1, -2, 3 Rotation: 45, 10, 20"
+        );
+    }
 
     #[test]
     fn range() {
@@ -266,6 +293,23 @@ mod tests {
             let (_, azimuth, elevation) = position_a.compute_range_azimuth_elevation(&position_b);
             assert!(azimuth == 0);
             assert!(elevation == 0);
+        }
+    }
+
+    #[test]
+    fn elevation_with_zero_horizontal_distance() {
+        let origin = Position::new(0, 0, 0, 0, 0, 0);
+        for (target, expected) in [
+            ((0, 0, 0), (0, 0, 0)),
+            ((0, 10, 0), (10, 0, 90)),
+            ((0, -10, 0), (10, 0, -90)),
+        ] {
+            let peer = Position::new(target.0, target.1, target.2, 0, 0, 0);
+            assert_eq!(
+                origin.compute_range_azimuth_elevation(&peer),
+                expected,
+                "target {target:?}"
+            );
         }
     }
 }

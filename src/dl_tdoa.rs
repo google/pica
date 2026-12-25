@@ -856,6 +856,52 @@ mod tests {
         );
     }
 
+    fn set_dt_anchor_rounds(
+        pica: &mut Pica,
+        handle: Handle,
+        session_id: u32,
+        rounds: Vec<DtAnchorRangingRound>,
+    ) {
+        let rounds_pkts = send_cmd(
+            pica,
+            handle,
+            SessionUpdateDtAnchorRangingRoundsCmd {
+                session_token: session_id,
+                ranging_rounds: rounds,
+            },
+        );
+        assert_eq!(
+            SessionUpdateDtAnchorRangingRoundsRsp::decode_full(&rounds_pkts[0])
+                .unwrap()
+                .status,
+            uci::Status::Ok
+        );
+    }
+
+    fn assert_session_started_active(pica: &mut Pica, handle: Handle, session_id: u32) {
+        let start_pkts = send_cmd(pica, handle, SessionStartCmd { session_id });
+        assert_eq!(
+            SessionStartRsp::decode_full(&start_pkts[0]).unwrap().status,
+            uci::Status::Ok
+        );
+        assert_eq!(
+            SessionStatusNtf::decode_full(&start_pkts[1])
+                .unwrap()
+                .session_state,
+            SessionState::SessionStateActive
+        );
+    }
+
+    fn start_configured_dt_anchor(
+        pica: &mut Pica,
+        handle: Handle,
+        session_id: u32,
+        rounds: Vec<DtAnchorRangingRound>,
+    ) {
+        set_dt_anchor_rounds(pica, handle, session_id, rounds);
+        assert_session_started_active(pica, handle, session_id);
+    }
+
     fn start_dt_anchor(
         pica: &mut Pica,
         session_id: u32,
@@ -874,15 +920,7 @@ mod tests {
             ranging_duration_ms,
             extra_tlvs,
         );
-        let _ = send_cmd(
-            pica,
-            handle,
-            SessionUpdateDtAnchorRangingRoundsCmd {
-                session_token: session_id,
-                ranging_rounds: rounds,
-            },
-        );
-        let _ = send_cmd(pica, handle, SessionStartCmd { session_id });
+        start_configured_dt_anchor(pica, handle, session_id, rounds);
         handle
     }
 
@@ -904,7 +942,7 @@ mod tests {
             ranging_duration_ms,
             extra_tlvs,
         );
-        let _ = send_cmd(
+        let rounds_pkts = send_cmd(
             pica,
             handle,
             SessionUpdateDtTagRangingRoundsCmd {
@@ -912,7 +950,13 @@ mod tests {
                 ranging_round_indexes: round_indexes,
             },
         );
-        let _ = send_cmd(pica, handle, SessionStartCmd { session_id });
+        assert_eq!(
+            SessionUpdateDtTagRangingRoundsRsp::decode_full(&rounds_pkts[0])
+                .unwrap()
+                .status,
+            uci::Status::Ok
+        );
+        assert_session_started_active(pica, handle, session_id);
         handle
     }
 
@@ -1635,5 +1679,253 @@ mod tests {
         assert_eq!(m.aoa_azimuth, AZIMUTH_15_DEG_Q9_7);
         assert_eq!(m.aoa_azimuth_fom, AOA_FOM_FULL);
         assert_eq!((m.aoa_elevation, m.aoa_elevation_fom), (0, 0));
+    }
+
+    #[test]
+    fn dl_tdoa_default_round_spacing_cfo_and_omitted_active_rounds() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(TAG_TO_INIT_MEASUREMENT)));
+        let _ = start_dt_anchor(
+            &mut pica,
+            DL_TDOA_SESSION_ID,
+            INIT_ANCHOR_MAC,
+            RANGING_DURATION_100_MS,
+            vec![
+                DtAnchorRangingRound {
+                    round_index: 0,
+                    role: DtAnchorActingRole::Initiator,
+                },
+                DtAnchorRangingRound {
+                    round_index: 1,
+                    role: DtAnchorActingRole::Initiator,
+                },
+            ],
+            vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::DlTdoaRangingMethod,
+                v: vec![DlTdoaRangingMethod::SsTwr as u8],
+            }],
+        );
+        let _ = start_dt_anchor(
+            &mut pica,
+            DL_TDOA_SESSION_ID,
+            RESP_ANCHOR_MAC,
+            RANGING_DURATION_100_MS,
+            vec![
+                DtAnchorRangingRound {
+                    round_index: 0,
+                    role: DtAnchorActingRole::Responder,
+                },
+                DtAnchorRangingRound {
+                    round_index: 1,
+                    role: DtAnchorActingRole::Responder,
+                },
+            ],
+            vec![],
+        );
+        let tag = start_dt_tag(
+            &mut pica,
+            DL_TDOA_SESSION_ID,
+            TAG_MAC,
+            RANGING_DURATION_100_MS,
+            vec![0, 1],
+            vec![],
+        );
+
+        pica.dl_tdoa_ranging(tag, DL_TDOA_SESSION_ID);
+        let pkt = drain_reassembled_packet(&mut pica, tag);
+        let ntf = ShortMacDlTDoASessionInfoNtf::decode_full(&pkt).unwrap();
+        assert!(
+            ntf.dl_tdoa_measurements
+                .iter()
+                .all(|m| m.measurement.active_ranging_rounds.is_empty())
+        );
+        assert_eq!(ntf.dl_tdoa_measurements[1].measurement.anchor_cfo, 0);
+        assert_eq!(ntf.dl_tdoa_measurements[3].measurement.anchor_cfo, 0);
+        let r0_tx = ntf.dl_tdoa_measurements[0]
+            .measurement
+            .tx_timestamp_64
+            .unwrap();
+        let r1_tx = ntf.dl_tdoa_measurements[2]
+            .measurement
+            .tx_timestamp_64
+            .unwrap();
+        assert_eq!(r1_tx - r0_tx, 25 * ONE_SLOT_TICKS);
+    }
+
+    #[test]
+    fn dl_tdoa_filters_incompatible_idle_and_suspended_anchors() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(TAG_TO_INIT_MEASUREMENT)));
+        let round0 = || {
+            vec![DtAnchorRangingRound {
+                round_index: 0,
+                role: DtAnchorActingRole::Initiator,
+            }]
+        };
+        let _ = start_dt_anchor(
+            &mut pica,
+            DL_TDOA_SESSION_ID,
+            [0x10, 0x01],
+            RANGING_DURATION_100_MS,
+            round0(),
+            vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::ChannelNumber,
+                v: vec![ChannelNumber::ChannelNumber5 as u8],
+            }],
+        );
+        let _ = start_dt_anchor(
+            &mut pica,
+            DL_TDOA_SESSION_ID,
+            [0x10, 0x02],
+            RANGING_DURATION_100_MS,
+            round0(),
+            vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::SuspendRangingRounds,
+                v: vec![SuspendRangingRounds::Enable as u8],
+            }],
+        );
+        let wrong_mode = add_reset_device(&mut pica);
+        configure_fira_session(
+            &mut pica,
+            wrong_mode,
+            &FiraSessionConfig {
+                session_id: DL_TDOA_SESSION_ID,
+                session_type: SessionType::FiraRangingSession,
+                role: DeviceRole::DtAnchor,
+                dev_type: DeviceType::Controller,
+                mac_mode: MacAddressMode::Mode2,
+                multi_node_mode: MultiNodeMode::OneToMany,
+                local_mac: &[0x10, 0x03, 0, 0, 0, 0, 0, 0],
+                dst_mac: None,
+                ranging_round_usage: RangingRoundUsage::OneWayRangingDlTdoa,
+                ranging_duration_ms: RANGING_DURATION_100_MS,
+                extra_tlvs: vec![],
+            },
+        );
+        start_configured_dt_anchor(&mut pica, wrong_mode, DL_TDOA_SESSION_ID, round0());
+
+        let idle_anchor = add_reset_device(&mut pica);
+        configure_dl_tdoa(
+            &mut pica,
+            idle_anchor,
+            DL_TDOA_SESSION_ID,
+            (DeviceRole::DtAnchor, DeviceType::Controller),
+            [0x10, 0x04],
+            RANGING_DURATION_100_MS,
+            vec![],
+        );
+        set_dt_anchor_rounds(&mut pica, idle_anchor, DL_TDOA_SESSION_ID, round0());
+
+        let valid_anchor = start_dt_anchor(
+            &mut pica,
+            DL_TDOA_SESSION_ID,
+            INIT_ANCHOR_MAC,
+            RANGING_DURATION_100_MS,
+            round0(),
+            vec![],
+        );
+
+        let tag = start_dt_tag(
+            &mut pica,
+            DL_TDOA_SESSION_ID,
+            TAG_MAC,
+            RANGING_DURATION_100_MS,
+            vec![0],
+            vec![],
+        );
+        let tag_session = pica.devices[&tag]
+            .device
+            .session(DL_TDOA_SESSION_ID)
+            .unwrap();
+        let active: Vec<Handle> = pica
+            .dl_tdoa_anchors(tag, DL_TDOA_SESSION_ID, tag_session)
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect();
+        assert_eq!(active, vec![valid_anchor]);
+    }
+
+    #[test]
+    fn dl_tdoa_sorts_time_reference_anchor_first() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(TAG_TO_INIT_MEASUREMENT)));
+        let _ = start_dt_anchor(
+            &mut pica,
+            DL_TDOA_SESSION_ID,
+            INIT_ANCHOR_MAC,
+            RANGING_DURATION_100_MS,
+            vec![DtAnchorRangingRound {
+                round_index: 0,
+                role: DtAnchorActingRole::Initiator,
+            }],
+            vec![],
+        );
+        let _ = start_dt_anchor(
+            &mut pica,
+            DL_TDOA_SESSION_ID,
+            [0x3C, 0x01],
+            RANGING_DURATION_100_MS,
+            vec![DtAnchorRangingRound {
+                round_index: 0,
+                role: DtAnchorActingRole::Responder,
+            }],
+            vec![],
+        );
+        let _ = start_dt_anchor(
+            &mut pica,
+            DL_TDOA_SESSION_ID,
+            [0x3C, 0x02],
+            RANGING_DURATION_100_MS,
+            vec![DtAnchorRangingRound {
+                round_index: 0,
+                role: DtAnchorActingRole::Responder,
+            }],
+            vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::DlTdoaTimeReferenceAnchor,
+                v: vec![1],
+            }],
+        );
+        let tag = start_dt_tag(
+            &mut pica,
+            DL_TDOA_SESSION_ID,
+            TAG_MAC,
+            RANGING_DURATION_100_MS,
+            vec![0],
+            vec![],
+        );
+
+        pica.dl_tdoa_ranging(tag, DL_TDOA_SESSION_ID);
+        let pkt = drain_reassembled_packet(&mut pica, tag);
+        let ntf = ShortMacDlTDoASessionInfoNtf::decode_full(&pkt).unwrap();
+        assert_eq!(ntf.dl_tdoa_measurements[1].mac_address, 0x023C);
+        assert_eq!(ntf.dl_tdoa_measurements[2].mac_address, 0x013C);
+    }
+
+    #[test]
+    fn dl_tdoa_suppresses_anchor_and_disabled_tag_ntfs() {
+        let mut pica = Pica::new(Box::new(FixedEstimator(TAG_TO_INIT_MEASUREMENT)));
+        let anchor = start_dt_anchor(
+            &mut pica,
+            DL_TDOA_SESSION_ID,
+            INIT_ANCHOR_MAC,
+            RANGING_DURATION_100_MS,
+            vec![DtAnchorRangingRound {
+                round_index: 0,
+                role: DtAnchorActingRole::Initiator,
+            }],
+            vec![],
+        );
+        let disabled_tag = start_dt_tag(
+            &mut pica,
+            DL_TDOA_SESSION_ID,
+            [0x5E, 0x70],
+            RANGING_DURATION_100_MS,
+            vec![0],
+            vec![AppConfigTlv {
+                cfg_id: AppConfigTlvType::SessionInfoNtfConfig,
+                v: vec![SessionInfoNtfConfig::Disable as u8],
+            }],
+        );
+
+        pica.dl_tdoa_ranging(anchor, DL_TDOA_SESSION_ID);
+        pica.dl_tdoa_ranging(disabled_tag, DL_TDOA_SESSION_ID);
+        assert!(pica.drain_packets().next().is_none());
     }
 }

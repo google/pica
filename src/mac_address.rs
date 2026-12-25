@@ -28,7 +28,7 @@ const EXTENDED_MAC_ADDRESS_STR_SIZE: usize = 2 * EXTENDED_MAC_ADDRESS_SIZE;
 /// Error returned when parsing a [`MacAddress`] fails.
 #[derive(Error, Debug)]
 pub enum Error {
-    #[error("MacAddress has the wrong format: 0")]
+    #[error("MacAddress has the wrong format: {0}")]
     MacAddressWrongFormat(String),
 }
 
@@ -153,6 +153,12 @@ mod tests {
     fn invalid_mac_address_short() {
         let invalid_mac_address = "00:11:22";
         MacAddress::new(invalid_mac_address.into()).unwrap();
+    }
+
+    #[test]
+    fn invalid_mac_address_error_includes_input() {
+        let err = MacAddress::new("00:11:22".into()).unwrap_err();
+        assert_eq!(err.to_string(), "MacAddress has the wrong format: 001122");
     }
 
     #[test]
