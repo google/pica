@@ -78,8 +78,7 @@ fn azimuth(delta: Vec3) -> f32 {
 }
 
 fn elevation(delta: Vec3) -> f32 {
-    checked_div(delta.y, f32::sqrt(delta.x.powi(2) + delta.z.powi(2)))
-        .map_or(delta.y.signum() * std::f32::consts::FRAC_PI_2, f32::atan)
+    delta.y.atan2(delta.x.hypot(delta.z))
 }
 
 impl Position {
@@ -266,6 +265,23 @@ mod tests {
             let (_, azimuth, elevation) = position_a.compute_range_azimuth_elevation(&position_b);
             assert!(azimuth == 0);
             assert!(elevation == 0);
+        }
+    }
+
+    #[test]
+    fn elevation_with_zero_horizontal_distance() {
+        let origin = Position::new(0, 0, 0, 0, 0, 0);
+        for (target, expected) in [
+            ((0, 0, 0), (0, 0, 0)),
+            ((0, 10, 0), (10, 0, 90)),
+            ((0, -10, 0), (10, 0, -90)),
+        ] {
+            let peer = Position::new(target.0, target.1, target.2, 0, 0, 0);
+            assert_eq!(
+                origin.compute_range_azimuth_elevation(&peer),
+                expected,
+                "target {target:?}"
+            );
         }
     }
 }
