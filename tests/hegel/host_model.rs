@@ -1914,6 +1914,17 @@ impl HostModel {
             let dt_ms = tc.draw(gs::integers::<u64>().min_value(0).max_value(120));
             self.now += Duration::from_millis(dt_ms);
         }
+        let active_before_tick: BTreeSet<(Handle, u32)> = self
+            .sessions
+            .keys()
+            .copied()
+            .filter(|&(h, sid)| {
+                self.monitor
+                    .device(h)
+                    .and_then(|d| d.sessions.get(&sid))
+                    .is_some_and(|s| s.state == SessionState::SessionStateActive)
+            })
+            .collect();
         self.pica.tick(self.now);
         let packets = self.monitor.observe_drain(&mut self.pica);
         for &(handle, ref bytes) in &packets {
@@ -1953,6 +1964,16 @@ impl HostModel {
                             .flatten()
                             .copied()
                             .collect();
+                        let peer_paired_and_unsuspended =
+                            !self.suspended_sessions.contains(&(peer_handle, token))
+                                && matches!(
+                                    self.sessions.get(&(peer_handle, token)),
+                                    Some(SessionKind::Twr {
+                                        is_controller: peer_ctrl,
+                                        peer_handle: back_peer,
+                                        ..
+                                    }) if *peer_ctrl != is_controller && *back_peer == handle
+                                );
                         for meas in &summary.measurements {
                             assert!(
                                 allowed.contains(&meas.mac),
@@ -1960,33 +1981,40 @@ impl HostModel {
                                 meas.mac,
                                 allowed
                             );
+                            let anchor_handle = self
+                                .active_anchors
+                                .iter()
+                                .find_map(|(&h, &mac)| (mac == meas.mac).then_some(h));
+                            let peer_was_eligible = meas.mac == peer_mac
+                                && peer_paired_and_unsuspended
+                                && active_before_tick.contains(&(peer_handle, token));
+                            let expected_handle =
+                                anchor_handle.or(peer_was_eligible.then_some(peer_handle));
                             if meas.status == Status::Ok {
-                                assert_eq!(Some(meas.distance), live_expected);
+                                assert_eq!(
+                                    Some(meas.distance),
+                                    expected_handle.and_then(|matched| self
+                                        .estimator
+                                        .get(handle, matched)
+                                        .map(|m| m.range)),
+                                    "unexpected Status::Ok for {:?} on session {token} (expected_handle={expected_handle:?})",
+                                    meas.mac
+                                );
                             } else {
                                 assert_eq!(meas.status, Status::RangingRxTimeout);
-                                if live_expected.is_none() {
-                                    assert_eq!(meas.distance, 0);
-                                }
+                                assert_eq!(meas.distance, 0);
                             }
                         }
                         if is_controller
                             && let Some(expected_range) = live_expected
                             && max_measurements == 0
                             && allowed.contains(&peer_mac)
-                            && !self.suspended_sessions.contains(&(peer_handle, token))
+                            && peer_paired_and_unsuspended
                             && self
                                 .monitor
                                 .device(peer_handle)
                                 .and_then(|d| d.sessions.get(&token))
                                 .is_some_and(|s| s.state == SessionState::SessionStateActive)
-                            && matches!(
-                                self.sessions.get(&(peer_handle, token)),
-                                Some(SessionKind::Twr {
-                                    is_controller: false,
-                                    peer_handle: back_peer,
-                                    ..
-                                }) if *back_peer == handle
-                            )
                             && let Some(peer_meas) =
                                 summary.measurements.iter().find(|m| m.mac == peer_mac)
                         {
