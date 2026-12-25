@@ -112,7 +112,7 @@ fn command_error_response(gid: GroupId, oid: u8, status: uci::Status) -> Control
     ControlPacket {
         mt: uci::MessageType::Response,
         gid,
-        payload: vec![oid, 0, 0, status.into()],
+        payload: vec![oid & crate::OID_MASK, 0, 0, status.into()],
     }
 }
 
@@ -355,7 +355,7 @@ impl Device {
                     //      STATUS_SYNTAX_ERROR.
                     Err(_) => {
                         let group_id = mt_gid & 0xf;
-                        let opcode_id = oid & 0x3f;
+                        let opcode_id = oid & crate::OID_MASK;
 
                         let status = if GroupId::try_from(group_id).is_ok() {
                             uci::Status::UnknownOid
@@ -752,6 +752,25 @@ mod tests {
         assert_eq!(bytes[0] & 0x0F, UNASSIGNED_GID);
         assert_eq!(bytes[1] & 0x3F, TEST_OID);
         assert_eq!(bytes[4], UCI_STATUS_UNKNOWN_GID);
+    }
+
+    #[test]
+    fn error_responses_mask_oid_rfu_bits() {
+        let mut device = reset_device();
+        for (gid_byte, oid, expected_status) in [
+            (0x20, 0x3F, UCI_STATUS_UNKNOWN_OID),
+            (0x20 | VENDOR_RESERVED_GID, TEST_OID, UCI_STATUS_UNKNOWN_GID),
+            (0x20 | UNASSIGNED_GID, TEST_OID, UCI_STATUS_UNKNOWN_GID),
+        ] {
+            let cmd = [gid_byte, 0xC0 | oid, 0x00, 0x00];
+            let effects = device.receive_packet(cmd.to_vec(), Instant::now());
+            assert_eq!(effects.len(), 1);
+            let DeviceEffect::SendPacket(bytes) = &effects[0] else {
+                panic!("expected SendPacket");
+            };
+            assert_eq!(bytes[1], oid, "RFU bits leaked for gid_byte={gid_byte:#x}");
+            assert_eq!(bytes[4], expected_status);
+        }
     }
 
     #[test]
