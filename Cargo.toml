@@ -59,7 +59,8 @@ unreadable_literal = "warn"
 unwrap_used = "deny"
 
 [features]
-default = ["cli", "web"]
+default = ["cli", "web", "env-filter"]
+env-filter = ["tracing-subscriber?/env-filter"]
 ffi = []
 hegel = ["dep:hegeltest"]
 log = ["tracing/log"]
@@ -102,7 +103,7 @@ hex = "0.4.3"
 hyper = { version = "0.14", features = ["server", "stream", "http1", "tcp"], optional = true }
 parking_lot = { version = "0.12", optional = true }
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"], optional = true }
+tracing-subscriber = { version = "0.3.23", optional = true }
 pdl-runtime = "0.5.2"
 serde = { version = "1.0", features = ["derive"], optional = true }
 serde_json = { version = "1.0", optional = true }
